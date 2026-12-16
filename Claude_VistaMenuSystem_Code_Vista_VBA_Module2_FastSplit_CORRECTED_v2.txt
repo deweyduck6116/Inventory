@@ -1,0 +1,2957 @@
+' ==============================================================================
+' ISOLATED UTILITY - zqs_FastSplit  (Fast Split Order for HEMO, 4E, 4CFLUIDS, 4DFLUIDS)
+' Paste this whole file into a NEW module (VBA editor: Insert > Module).  It uses nothing from the Vista Menu module (Module1) and changes nothing in it:
+' every helper below is its own private copy of the tested Module1 code.  Run it from Tools > Macros: zqs_FastSplit.  Only that one macro is public.
+'
+' WHAT IT DOES
+'   1. For each of the 4 areas it reads the order list.  An area that already has an OPEN order (blank status) is SKIPPED.
+'   2. For every other area: AutoGen, then every line is cut to the LARGER half (same rules as menu option 20: pack-aware, quantity 1 stays 1, overstocked
+'      items and lines not in whole packs are left whole), the order is re-read and checked (ZQS_VERIFY_ENABLED), then RELEASED (and printed like option 8a, ZQS_PRINT_TICKETS).
+'   3. A box tells you to POST the first orders and WAITS.  When you click OK it checks that each first order is POSTED (areas not posted yet are asked about again).
+'   4. For each posted area: second AutoGen; every line is set to the smaller of the new AutoGen quantity and the HELD half of the first order (whole packs only; items
+'      that were not split get 0), checked, and RELEASED (and printed).  A second order whose lines would all be 0 is NOT released.
+'   Anything unexpected on the host STOPS the run (nothing more is done; the log says where).  Released orders cannot be un-released from here.
+' Log: <MSD>\PARX_Order_Archives\Utility_FastSplit_Log\FastSplit_Log_<date_time>.txt (written as it goes).
+' It also appends rows to <MSD>\PARX_Order_Archives\SplitOrder2ndHalves\SplitOrder2ndHalves.csv (same format as menu options 20 / 21) so the pick ticket page and the
+' Daily Reconciliation see the split (ZQS_WRITE_HELD).  UNTESTED on the host: try it on PAR TEST first, by editing zqs_Areas.
+' Do NOT add your own "Option Explicit" line: the copied helper code was written without it (a check found no undeclared variable, but it was not compiled).
+' Built 2026-12-15 (P29) by 02_WORK\p29\build_fastsplit.py from the tested helper code of Testv9n5 (copies of g07_ / g07b_ / g07e_ / sp20_ / sp21_ / sp22_ / h08c_ procedures).
+' ==============================================================================
+
+Private Const ZQS_MSD As String = "C:\Users\VHAPHOKeyJ\OneDrive - Department of Veterans Affairs\My Documents\MSD"
+Private Const ZQS_PRINT_TICKETS As Boolean = True       ' True = release AND print (I5045, SEC, screen) like option 8a;  False = release only
+Private Const ZQS_VERIFY_ENABLED As Boolean = True              ' True = re-read every edited order before releasing it (safer, a little slower);  False = skip the re-read
+Private Const ZQS_WRITE_HELD As Boolean = True          ' True = also write SplitOrder2ndHalves.csv rows (pick ticket page + Daily Reconciliation read them)
+
+Private zqs_IE(1 To 4) As String
+Private zqs_Nm(1 To 4) As String
+Private zqs_St(1 To 4) As String          ' "" pending, FIRST = first half released, BOTH = both released, or a text saying why not
+Private zqs_O1(1 To 4) As String
+Private zqs_O2(1 To 4) As String
+Private zqs_HeldRec(1 To 4) As String     ' one line per halved item: imf <tab> orig <tab> first <tab> held <tab> ui <tab> desc   (lines separated by vbLf)
+Private zqs_N1(1 To 4) As Long            ' lines halved in the first order
+Private zqs_N2(1 To 4) As Long            ' lines on the second order that were set / kept
+Private zqs_Secs(1 To 4) As Double
+Private zqs_Path As String
+Private zqs_Step As String
+Private zqs_Cur As Long
+
+' ===== module-level variables and types used by the copied helper code below (copied unchanged from the Vista Menu module) =====
+Private g07n_PkImf() As String      ' v61: pack sizes of <MSD>\Inputs\PrimaryStorageManufacturerUoI.csv (IMF)
+Private g07n_PkNum() As Double      ' v61: pack size number (one row per level; the HIGHER number is the Unit of Issue)
+Private g07n_PkN As Long
+Private g07n_PkNorm() As Boolean    ' v70: the row's Normal? column (column D) = YES
+Private g07n_PkHasNorm As Boolean   ' v70: True when the file's header has a Normal? column
+Private g07n_ExKeys As String       ' v71: exempt-from-Normal items of <MSD>\Inputs\NormalExemptions.csv, as |IE:IMF| keys
+Private g07n_ExN As Long
+Private g07o_K() As String        ' v77: overstocked items, key IE:IMF
+Private g07o_D() As Long          ' v77: date the item was flagged, yyyymmdd (latest)
+Private g07o_N As Long
+Private Type sp20_LineRec
+    imf As String
+    desc As String
+    ui As String
+    qty As String
+    cf As String
+    outcome As String
+    why As String
+    prompt As String
+    ver As String
+    origQ As Long
+    firstQ As Long
+    heldQ As Long
+    verQ As Long
+    edited As Boolean
+End Type
+Private sp21_Step As String      ' v100: what option 21 was doing (shown when it stops)
+
+' The four areas (IE numbers).  PAR TEST for a trial run: put "881" in one of the slots.
+Private Sub zqs_Areas()
+
+    zqs_IE(1) = "321"      ' HEMO
+    zqs_IE(2) = "763"      ' 4E
+    zqs_IE(3) = "698"      ' 4CFLUIDS
+    zqs_IE(4) = "693"      ' 4DFLUIDS
+
+End Sub
+
+Public Sub zqs_FastSplit()
+
+    Dim ttl As String
+    Dim i As Long
+    Dim e As String
+    Dim abortMsg As String
+    Dim ans As Long
+    Dim pend As String
+    Dim res As String
+    Dim e2 As String
+    Dim backAtPrim As Boolean
+    Dim errText As String
+    Dim msg As String
+    Dim t0 As Double
+    Dim tPause As Double
+    Dim tP As Double
+    Dim anyFirst As Boolean
+    Dim nIdx As Long
+
+    ttl = "Fast Split Order"
+    zqs_Areas
+    ans = MsgBox("FAST SPLIT ORDER - " & zqs_IE(1) & ", " & zqs_IE(2) & ", " & zqs_IE(3) & ", " & zqs_IE(4) & " (HEMO, 4E, 4CFLUIDS, 4DFLUIDS)" & vbCrLf & vbCrLf & _
+                 "1. An area that already has an open order is SKIPPED." & vbCrLf & _
+                 "2. Each other area: AutoGen, every line cut to the larger half, checked, RELEASED" & IIf(ZQS_PRINT_TICKETS, " and PRINTED", "") & "." & vbCrLf & _
+                 "3. You POST the first orders (the run waits for you)." & vbCrLf & _
+                 "4. Each posted area: second AutoGen, quantities capped at the held halves, checked, RELEASED" & IIf(ZQS_PRINT_TICKETS, " and PRINTED", "") & "." & vbCrLf & vbCrLf & _
+                 "Released orders cannot be un-released from here.  The host must be idle." & vbCrLf & "OK = start    Cancel = stop", vbOKCancel + vbQuestion, ttl)
+    If ans <> vbOK Then Exit Sub
+
+    On Error GoTo EH
+    t0 = Timer
+    zqs_Path = zqs_LogPath()
+    zqs_Wr ttl & "  STARTED " & VBA.Format(VBA.Now, "yyyy-mm-dd hh:nn:ss") & "   print=" & ZQS_PRINT_TICKETS & " verify=" & ZQS_VERIFY_ENABLED & " heldfile=" & ZQS_WRITE_HELD
+    zqs_Wr "Areas: " & zqs_IE(1) & ", " & zqs_IE(2) & ", " & zqs_IE(3) & ", " & zqs_IE(4)
+    g07o_Load                  ' overstocked items (Issue Log) get no second half
+    g07n_PackLoad              ' Normal pack sizes
+    g07n_ExemptLoad
+    If Not g07_ReturnToPrim() Then
+        zqs_Wr "STOPPED: the host could not be taken to the PRIM menu.  " & VBA.Replace(g07_Where(), vbCrLf, " | ")
+        MsgBox "Could not get the host to the PRIM menu. Nothing was done.", vbExclamation, ttl
+        Exit Sub
+    End If
+
+    ' ---------------- phase 1: first halves ----------------
+    For i = 1 To 4
+        zqs_Cur = i
+        tP = Timer
+        e = zqs_Phase1(i)
+        zqs_Secs(i) = zqs_Secs(i) + (Timer - tP)
+        If e <> "" Then
+            abortMsg = "STOPPED in area IE " & zqs_IE(i) & " (" & zqs_Nm(i) & "): " & e
+            GoTo Finish
+        End If
+    Next i
+    zqs_Wr "PHASE 1 finished after " & zqs_Dur(Timer - t0)
+
+    For i = 1 To 4
+        If zqs_St(i) = "FIRST" Then
+            anyFirst = True
+            pend = pend & "   " & zqs_Nm(i) & "  -  order " & zqs_O1(i) & vbCrLf
+        End If
+    Next i
+    If Not anyFirst Then
+        zqs_Wr "No first order was released, so there is nothing to post and no second order."
+        GoTo Finish
+    End If
+
+    ' ---------------- pause: you post the first orders ----------------
+    tPause = Timer
+    ans = MsgBox("FIRST HALVES ARE RELEASED." & vbCrLf & vbCrLf & "POST these orders now:" & vbCrLf & pend & vbCrLf & _
+                 "Click OK when ALL of them are POSTED (the run checks each one)." & vbCrLf & "Cancel = stop here (no second orders).", vbOKCancel + vbExclamation, ttl & " - POST NOW")
+    zqs_Wr "Pause for posting: " & zqs_Dur(Timer - tPause) & "  (answer " & IIf(ans = vbOK, "OK", "Cancel") & ")"
+    If ans <> vbOK Then
+        abortMsg = "Stopped by you at the posting pause.  No second order was made."
+        GoTo Finish
+    End If
+    t0 = t0 + (Timer - tPause)      ' the waiting time is not counted in the run time
+
+    ' ---------------- phase 2: second orders ----------------
+    Do
+        pend = ""
+        For i = 1 To 4
+            If zqs_St(i) = "FIRST" Then
+                zqs_Cur = i
+                tP = Timer
+                e2 = ""
+                res = zqs_Phase2(i, e2)
+                zqs_Secs(i) = zqs_Secs(i) + (Timer - tP)
+                If e2 <> "" Then
+                    abortMsg = "STOPPED in area IE " & zqs_IE(i) & " (" & zqs_Nm(i) & "), second order: " & e2
+                    GoTo Finish
+                End If
+                If res = "NOTPOSTED" Then pend = pend & "   " & zqs_Nm(i) & "  -  order " & zqs_O1(i) & vbCrLf
+            End If
+        Next i
+        If pend = "" Then Exit Do
+        tPause = Timer
+        ans = MsgBox("NOT POSTED YET:" & vbCrLf & pend & vbCrLf & "Post them, then click OK to check again." & vbCrLf & "Cancel = skip these areas (no second order for them).", vbOKCancel + vbExclamation, ttl & " - POST NOW")
+        zqs_Wr "Pause for posting again: " & zqs_Dur(Timer - tPause) & "  (answer " & IIf(ans = vbOK, "OK", "Cancel") & ")"
+        t0 = t0 + (Timer - tPause)
+        If ans <> vbOK Then
+            For i = 1 To 4
+                If zqs_St(i) = "FIRST" Then zqs_St(i) = "FIRST ONLY - first order not posted, no second order"
+            Next i
+            Exit Do
+        End If
+    Loop
+
+Finish:
+    On Error Resume Next
+    backAtPrim = g07_ReturnToPrim()
+    zqs_Wr "Finished " & VBA.Format(VBA.Now, "yyyy-mm-dd hh:nn:ss") & "   run time (without the posting pauses) " & zqs_Dur(Timer - t0)
+    If abortMsg <> "" Then zqs_Wr abortMsg
+    msg = ttl & " - " & IIf(abortMsg = "", "finished.", "STOPPED.") & vbCrLf & vbCrLf
+    For i = 1 To 4
+        If zqs_IE(i) <> "" Then
+            msg = msg & zqs_Nm(i) & " (IE " & zqs_IE(i) & "): " & IIf(zqs_St(i) = "", "not reached", zqs_St(i))
+            If zqs_O1(i) <> "" Then msg = msg & "   first " & zqs_O1(i)
+            If zqs_O2(i) <> "" Then msg = msg & "   second " & zqs_O2(i)
+            msg = msg & vbCrLf
+            zqs_Wr "RESULT " & zqs_Nm(i) & " (IE " & zqs_IE(i) & "): " & IIf(zqs_St(i) = "", "not reached", zqs_St(i)) & "  first=" & zqs_O1(i) & "  second=" & zqs_O2(i) & "  lines halved=" & zqs_N1(i) & "  second-order lines=" & zqs_N2(i) & "  time " & zqs_Dur(zqs_Secs(i))
+        End If
+    Next i
+    If abortMsg <> "" Then msg = msg & vbCrLf & VBA.Left(abortMsg, 420) & vbCrLf
+    msg = msg & vbCrLf & "Run time (without the posting pauses): " & zqs_Dur(Timer - t0) & vbCrLf
+    msg = msg & IIf(backAtPrim, "The host was returned to PRIM.", "NOTE: could not confirm the PRIM menu - use menu option 1.") & vbCrLf & "Log: " & VBA.Mid(zqs_Path, VBA.InStrRev(zqs_Path, "\") + 1)
+    MsgBox msg, IIf(abortMsg <> "", vbExclamation, vbInformation), ttl
+    Exit Sub
+
+EH:
+    errText = Err.Number & " - " & Err.Description
+    abortMsg = "Error: " & errText & "  (step: " & zqs_Step & ")"
+    Resume Finish
+
+End Sub
+
+' ---------------------------------------------------------------- phase 1, one area
+' Returns "" (also when the area was skipped or made no order: zqs_St says why) or a STOP message.
+Private Function zqs_Phase1(ByVal i As Long) As String
+
+    Dim ie As String
+    Dim hostName As String
+    Dim e As String
+    Dim elig() As String
+    Dim nElig As Long
+    Dim note As String
+    Dim ord As String
+    Dim r As String
+    Dim pages As Long
+    Dim detail As String
+    Dim rec() As sp20_LineRec
+    Dim n As Long
+    Dim tgt() As Long
+    Dim j As Long
+    Dim qn As Long
+    Dim fq As Long
+    Dim hq As Long
+    Dim why As String
+    Dim since As Long
+    Dim cnt As Long
+    Dim nEdit As Long
+    Dim nLeft As Long
+
+    ie = zqs_IE(i)
+    zqs_Step = "IE " & ie & ": looking for open orders"
+    e = g07_GoToDist(ie, hostName)
+    If e <> "" Then zqs_Phase1 = e: Exit Function
+    zqs_Nm(i) = IIf(hostName = "", "IE " & ie, hostName)
+    e = g07_ReadList(elig, nElig, note)
+    If e <> "" Then zqs_Phase1 = e & " (IE " & ie & ")": Exit Function
+    zqs_Wr "AREA " & zqs_Nm(i) & " (IE " & ie & "): " & note
+    If nElig > 0 Or zqs_NoteCount(note, "open but not today ") > 0 Then
+        zqs_St(i) = "SKIPPED - an open order already exists"
+        zqs_Wr "  SKIPPED: the area already has an open order" & IIf(nElig > 0, " (" & zqs_Join(elig, nElig) & ")", "")
+        zqs_Phase1 = zqs_LeaveArea()
+        Exit Function
+    End If
+    e = zqs_LeaveArea()
+    If e <> "" Then zqs_Phase1 = e: Exit Function
+
+    zqs_Step = "IE " & ie & ": AutoGen (first order)"
+    e = sp21_AutoGen(ie, zqs_Path)
+    If e <> "" Then zqs_Phase1 = e & " (IE " & ie & ")": Exit Function
+    If Not g07_ReturnToPrim() Then zqs_Phase1 = "Could not get the host back to the PRIM menu after the AutoGen (IE " & ie & ")." & vbCrLf & g07_Where(): Exit Function
+
+    zqs_Step = "IE " & ie & ": finding the new order"
+    e = g07_GoToDist(ie, hostName)
+    If e <> "" Then zqs_Phase1 = e: Exit Function
+    e = g07_ReadList(elig, nElig, note)
+    If e <> "" Then zqs_Phase1 = e & " (IE " & ie & ")": Exit Function
+    zqs_Wr "  after the AutoGen: " & note
+    If nElig = 0 Then
+        zqs_St(i) = "AUTOGEN MADE NO ORDER"
+        zqs_Wr "  The AutoGen did not make an open order for this area."
+        zqs_Phase1 = zqs_LeaveArea()
+        Exit Function
+    End If
+    If nElig > 1 Then
+        zqs_Phase1 = "After the AutoGen " & nElig & " open orders are listed (" & zqs_Join(elig, nElig) & "); only one was expected.  Nothing was changed in this area." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    ord = elig(1)
+    zqs_O1(i) = ord
+    zqs_Step = "IE " & ie & " order " & ord & ": opening"
+    r = g07_OpenOrder(ord, pages, detail)
+    If r = "ERR" Then zqs_Phase1 = detail & " (IE " & ie & ", order " & ord & ")": Exit Function
+    If r <> "OK" Then
+        zqs_St(i) = "FIRST ORDER " & ord & " NOT OPENED (" & r & " " & detail & ")"
+        zqs_Wr "  order " & ord & ": " & r & " " & detail
+        If r = "SKIP" Then
+            e = g07_ExitOrder()
+            If e <> "" Then zqs_Phase1 = e: Exit Function
+        End If
+        zqs_Phase1 = zqs_LeaveArea()
+        Exit Function
+    End If
+    ReDim rec(1 To 60)
+    n = 0
+    zqs_Step = "IE " & ie & " order " & ord & ": reading " & pages & " page(s)"
+    e = sp20_ReadAllPages(ord, pages, rec, n)
+    If e <> "" Then zqs_Phase1 = e & " (IE " & ie & ", order " & ord & ")": Exit Function
+    zqs_Wr "  order " & ord & ": " & pages & " page(s), " & n & " line(s) read"
+    ReDim tgt(1 To n + 1)
+    For j = 1 To n
+        tgt(j) = -1
+        rec(j).origQ = -1
+        rec(j).firstQ = -1
+        rec(j).heldQ = -1
+        rec(j).outcome = "LEFT"
+        If rec(j).qty = "" Or (rec(j).qty Like "*[!0-9]*") Then
+            rec(j).why = "QTY_NOT_A_WHOLE_NUMBER"
+        Else
+            qn = VBA.CLng(rec(j).qty)
+            rec(j).origQ = qn
+            If rec(j).cf <> "1" Then
+                rec(j).why = "CONVFACT_NOT_1"
+            ElseIf qn < 2 Then
+                rec(j).why = "QTY_BELOW_2"
+            ElseIf g07o_Check(ie, rec(j).imf, since, cnt) Then
+                rec(j).why = "OVERSTOCKED_NO_SECOND_HALF"
+            ElseIf Not sp22_SplitQty(ie, rec(j).imf, qn, fq, hq, why) Then
+                rec(j).why = why
+            Else
+                rec(j).outcome = "PENDING"
+                rec(j).firstQ = fq
+                rec(j).heldQ = hq
+                tgt(j) = fq
+                nEdit = nEdit + 1
+            End If
+        End If
+        If rec(j).outcome = "LEFT" Then nLeft = nLeft + 1
+    Next j
+    zqs_Wr "  order " & ord & ": " & nEdit & " line(s) to halve, " & nLeft & " left whole"
+    zqs_Step = "IE " & ie & " order " & ord & ": editing, checking, releasing"
+    e = zqs_Finish(i, 1, ord, rec, n, tgt, nEdit, False)
+    If e <> "" Then zqs_Phase1 = e & " (IE " & ie & ", order " & ord & ")": Exit Function
+    zqs_N1(i) = nEdit
+    zqs_St(i) = "FIRST"
+    zqs_Phase1 = zqs_LeaveArea()
+
+End Function
+
+' ---------------------------------------------------------------- phase 2, one area
+' Returns "" (done or skipped: zqs_St says), "NOTPOSTED", or sets errTxt (a STOP message).
+Private Function zqs_Phase2(ByVal i As Long, ByRef errTxt As String) As String
+
+    Dim ie As String
+    Dim hostName As String
+    Dim e As String
+    Dim selP() As String
+    Dim nP As Long
+    Dim note As String
+    Dim k As Long
+    Dim posted As Boolean
+    Dim elig() As String
+    Dim nElig As Long
+    Dim ord As String
+    Dim r As String
+    Dim pages As Long
+    Dim detail As String
+    Dim rec() As sp20_LineRec
+    Dim n As Long
+    Dim tgt() As Long
+    Dim j As Long
+    Dim qn As Long
+    Dim held As Long
+    Dim cap As Double
+    Dim nEdit As Long
+    Dim total As Double
+    Dim nHeldLines As Long
+
+    ie = zqs_IE(i)
+    zqs_Step = "IE " & ie & ": checking that the first order is posted"
+    e = g07_GoToDist(ie, hostName)
+    If e <> "" Then errTxt = e: Exit Function
+    e = g07e_ReadList("POSTED", "ALL", selP, nP, note)
+    If e <> "" Then errTxt = e & " (IE " & ie & ")": Exit Function
+    zqs_Wr "AREA " & zqs_Nm(i) & " (IE " & ie & ") second order: " & note
+    For k = 1 To nP
+        If selP(k) = zqs_O1(i) Then posted = True
+    Next k
+    e = zqs_LeaveArea()
+    If e <> "" Then errTxt = e: Exit Function
+    If Not posted Then
+        zqs_Wr "  first order " & zqs_O1(i) & " is NOT posted yet"
+        zqs_Phase2 = "NOTPOSTED"
+        Exit Function
+    End If
+
+    zqs_Step = "IE " & ie & ": AutoGen (second order)"
+    e = sp21_AutoGen(ie, zqs_Path)
+    If e <> "" Then errTxt = e & " (IE " & ie & ")": Exit Function
+    If Not g07_ReturnToPrim() Then errTxt = "Could not get the host back to the PRIM menu after the AutoGen (IE " & ie & ")." & vbCrLf & g07_Where(): Exit Function
+    zqs_Step = "IE " & ie & ": finding the second order"
+    e = g07_GoToDist(ie, hostName)
+    If e <> "" Then errTxt = e: Exit Function
+    e = g07_ReadList(elig, nElig, note)
+    If e <> "" Then errTxt = e & " (IE " & ie & ")": Exit Function
+    zqs_Wr "  after the second AutoGen: " & note
+    If nElig = 0 Then
+        zqs_St(i) = "FIRST ONLY - the second AutoGen made no order"
+        errTxt = zqs_LeaveArea()
+        Exit Function
+    End If
+    If nElig > 1 Then
+        errTxt = "After the second AutoGen " & nElig & " open orders are listed (" & zqs_Join(elig, nElig) & "); only one was expected.  Nothing was changed in this area." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    ord = elig(1)
+    zqs_O2(i) = ord
+    r = g07_OpenOrder(ord, pages, detail)
+    If r = "ERR" Then errTxt = detail & " (IE " & ie & ", order " & ord & ")": Exit Function
+    If r <> "OK" Then
+        zqs_St(i) = "FIRST ONLY - second order " & ord & " not opened (" & r & " " & detail & ")"
+        zqs_Wr "  order " & ord & ": " & r & " " & detail
+        If r = "SKIP" Then
+            e = g07_ExitOrder()
+            If e <> "" Then errTxt = e: Exit Function
+        End If
+        errTxt = zqs_LeaveArea()
+        Exit Function
+    End If
+    ReDim rec(1 To 60)
+    n = 0
+    zqs_Step = "IE " & ie & " order " & ord & ": reading " & pages & " page(s)"
+    e = sp20_ReadAllPages(ord, pages, rec, n)
+    If e <> "" Then errTxt = e & " (IE " & ie & ", order " & ord & ")": Exit Function
+    zqs_Wr "  order " & ord & ": " & pages & " page(s), " & n & " line(s) read (the new AutoGen)"
+    ReDim tgt(1 To n + 1)
+    For j = 1 To n
+        tgt(j) = -1
+        rec(j).origQ = -1
+        rec(j).firstQ = -1
+        rec(j).heldQ = -1
+        rec(j).outcome = "LEFT"
+        If rec(j).qty = "" Or (rec(j).qty Like "*[!0-9]*") Then
+            rec(j).why = "QTY_NOT_A_WHOLE_NUMBER"
+        ElseIf rec(j).cf <> "1" Then
+            rec(j).why = "CONVFACT_NOT_1 (left as the AutoGen made it)  *** EXCEPTION ***"
+            zqs_Wr "  IMF " & rec(j).imf & ": CONVFACT " & rec(j).cf & " - cannot be capped, left as the AutoGen made it  *** EXCEPTION ***"
+        Else
+            qn = VBA.CLng(rec(j).qty)
+            rec(j).origQ = qn
+            held = zqs_HeldOf(i, rec(j).imf)
+            If held < 0 Then held = 0
+            cap = qn
+            If held < cap Then cap = held
+            cap = sp22_PackFloor(ie, rec(j).imf, cap)
+            If cap <> qn Then
+                rec(j).outcome = "PENDING"
+                tgt(j) = VBA.CLng(cap)
+                nEdit = nEdit + 1
+            Else
+                rec(j).outcome = "KEEP"
+            End If
+        End If
+    Next j
+    For j = 1 To n
+        If rec(j).outcome = "KEEP" Then total = total + rec(j).origQ
+        If rec(j).outcome = "PENDING" Then total = total + tgt(j)
+        If rec(j).outcome = "LEFT" And rec(j).origQ >= 0 Then total = total + rec(j).origQ
+    Next j
+    zqs_Wr "  order " & ord & ": " & nEdit & " line(s) to change, total quantity after the changes " & total
+    If total <= 0 Then
+        zqs_St(i) = "FIRST ONLY - second order " & ord & " would be all 0, NOT released (delete it by hand)"
+        zqs_Wr "  every line would be 0: the second order is NOT released and NOT edited.  Delete order " & ord & " by hand."
+        e = g07_ExitOrder()
+        If e <> "" Then errTxt = e: Exit Function
+        errTxt = zqs_LeaveArea()
+        Exit Function
+    End If
+    zqs_Step = "IE " & ie & " order " & ord & ": editing, checking, releasing"
+    e = zqs_Finish(i, 2, ord, rec, n, tgt, nEdit, False)
+    If e <> "" Then errTxt = e & " (IE " & ie & ", order " & ord & ")": Exit Function
+    For j = 1 To n
+        If rec(j).outcome <> "LEFT" Then nHeldLines = nHeldLines + 1
+    Next j
+    zqs_N2(i) = nHeldLines
+    zqs_St(i) = "BOTH"
+    errTxt = zqs_LeaveArea()
+
+End Function
+
+' ---------------------------------------------------------------- edit, check, record, release (host at the LAST page of the open order, "Select Item(s): Quit//")
+' phase 1: rec() lines with outcome PENDING are set to tgt() (the larger half); phase 2: set to the capped quantity.  Leaves the order closed (host at "Select DISTRIBUTION ORDER:").
+Private Function zqs_Finish(ByVal i As Long, ByVal phase As Long, ByVal ord As String, rec() As sp20_LineRec, ByVal n As Long, tgt() As Long, ByVal nEdit As Long, ByRef dummy As Boolean) As String
+
+    Dim e As String
+    Dim ie As String
+    Dim j As Long
+    Dim nBad As Long
+    Dim badTxt As String
+
+    ie = zqs_IE(i)
+    If nEdit > 0 Then
+        e = zqs_EditQty(ie, ord, rec, n, tgt)
+        If e <> "" Then
+            zqs_Finish = e & vbCrLf & "Order " & ord & " was NOT released; it may be partly edited - check it on the host."
+            Exit Function
+        End If
+        If ZQS_VERIFY_ENABLED Then
+            zqs_Step = "IE " & ie & " order " & ord & ": leaving the order to check it"
+            e = g07_ExitOrder()
+            If e <> "" Then zqs_Finish = e: Exit Function
+            zqs_Step = "IE " & ie & " order " & ord & ": reopening to check"
+            e = zqs_Verify(ie, ord, rec, n, tgt, nBad, badTxt)
+            If e <> "" Then
+                zqs_Finish = e & vbCrLf & "Order " & ord & " was NOT released."
+                Exit Function
+            End If
+            If nBad > 0 Then
+                zqs_Wr "  CHECK FAILED on order " & ord & ": " & badTxt
+                zqs_Finish = nBad & " line(s) of order " & ord & " do not show the quantity that was typed: " & VBA.Left(badTxt, 300) & vbCrLf & "Order " & ord & " was NOT released; correct it on the host."
+                Exit Function
+            End If
+            zqs_Wr "  order " & ord & ": re-read OK, every edited line shows the typed quantity"
+        End If
+    End If
+    zqs_Step = "IE " & ie & " order " & ord & ": recording"
+    zqs_Record i, phase, ord, rec, n, tgt
+    zqs_Step = "IE " & ie & " order " & ord & ": releasing"
+    e = zqs_Release(ord)
+    If e <> "" Then zqs_Finish = e: Exit Function
+    zqs_Wr "  order " & ord & ": RELEASED" & IIf(ZQS_PRINT_TICKETS, " and printed", "")
+    e = g07_ExitOrder()
+    If e <> "" Then zqs_Finish = e & vbCrLf & "(order " & ord & " WAS released)"
+
+End Function
+
+' Same EI protocol as menu option 20 (sp20_EditOrder): per line, the typed quantity is only sent when the quantity prompt shows the number that was read from the screen.
+Private Function zqs_EditQty(ByVal ie As String, ByVal orderNo As String, rec() As sp20_LineRec, ByVal n As Long, tgt() As Long) As String
+
+    Const STEP_TIMEOUT = 20
+
+    Dim CR As String
+    Dim j As Long
+    Dim qn As Long
+    Dim pre As String
+    Dim st As String
+    Dim curTxt As String
+    Dim same As Boolean
+
+    CR = VBA.Chr(13)
+    Session.Transmit "EI" & CR
+    If Not g07b_WaitState("ITEM", STEP_TIMEOUT) Then
+        sp21_Snap zqs_Path, "EI did not give 'Select ITEM NO.:'"
+        zqs_EditQty = "Sent EI but 'Select ITEM NO.:' never appeared." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    For j = 1 To n
+        If rec(j).outcome = "PENDING" Then
+            zqs_Step = "order " & orderNo & ": editing IMF " & rec(j).imf
+            qn = rec(j).origQ
+            pre = g07b_Key()
+            Session.Transmit rec(j).imf & CR
+            st = g07b_WaitFirst(rec(j).imf, pre, STEP_TIMEOUT)
+            Select Case st
+                Case "BAD"
+                    rec(j).outcome = "LEFT"
+                    rec(j).why = "HOST_DID_NOT_ACCEPT_IMF"
+                    zqs_Wr "  IMF " & rec(j).imf & ": the host did not accept the IMF - left alone  *** EXCEPTION ***"
+                Case "QTY"
+                    rec(j).outcome = "LEFT"
+                    rec(j).why = "NOT_ON_ORDER_HOST_WENT_TO_QTY_PROMPT"
+                    zqs_Wr "  IMF " & rec(j).imf & ": host went straight to the quantity prompt (not on the order?) - left alone  *** EXCEPTION ***"
+                    Session.Transmit CR
+                    If Not g07b_WaitState("ITEM", STEP_TIMEOUT) Then
+                        sp21_Snap zqs_Path, "after IMF " & rec(j).imf
+                        zqs_EditQty = "Did not get back to 'Select ITEM NO.:' after IMF " & rec(j).imf & "." & vbCrLf & g07_Where()
+                        Exit Function
+                    End If
+                Case "OKNO", "OKYES"
+                    If st = "OKNO" Then
+                        Session.Transmit "Y" & CR
+                    Else
+                        Session.Transmit CR
+                    End If
+                    If Not g07b_WaitState("QTY", STEP_TIMEOUT) Then
+                        sp21_Snap zqs_Path, "no quantity prompt for IMF " & rec(j).imf
+                        zqs_EditQty = "Quantity prompt did not appear for IMF " & rec(j).imf & "." & vbCrLf & g07_Where()
+                        Exit Function
+                    End If
+                    curTxt = g07b_PromptNumber()
+                    rec(j).prompt = curTxt
+                    same = False
+                    If curTxt <> "" And VBA.IsNumeric(curTxt) Then
+                        If VBA.CDbl(curTxt) = VBA.CDbl(qn) Then same = True
+                    End If
+                    If same Then
+                        Session.Transmit VBA.CStr(tgt(j)) & CR
+                    Else
+                        Session.Transmit CR
+                    End If
+                    If Not g07b_WaitState("ITEM", STEP_TIMEOUT) Then
+                        sp21_Snap zqs_Path, "after the quantity for IMF " & rec(j).imf
+                        zqs_EditQty = "Did not get back to 'Select ITEM NO.:' after IMF " & rec(j).imf & "." & vbCrLf & g07_Where()
+                        Exit Function
+                    End If
+                    If same Then
+                        rec(j).outcome = "EDITED"
+                        rec(j).edited = True
+                        zqs_Wr "  IMF " & rec(j).imf & " " & rec(j).desc & ": " & qn & " -> " & tgt(j) & " (typed)"
+                    Else
+                        rec(j).outcome = "LEFT"
+                        rec(j).why = "PROMPT_MISMATCH (screen " & qn & ", prompt '" & curTxt & "')"
+                        zqs_Wr "  IMF " & rec(j).imf & ": screen shows " & qn & " but the quantity prompt shows '" & curTxt & "' - left alone  *** EXCEPTION ***"
+                    End If
+                Case "ITEM"
+                    rec(j).outcome = "LEFT"
+                    rec(j).why = "UNEXPECTED_PROMPT"
+                    zqs_Wr "  IMF " & rec(j).imf & ": unexpected prompt - left alone  *** EXCEPTION ***"
+                    sp21_Snap zqs_Path, "unexpected prompt, IMF " & rec(j).imf
+                Case Else
+                    sp21_Snap zqs_Path, "no recognised reply for IMF " & rec(j).imf & " (" & st & ")"
+                    zqs_EditQty = "No recognised reply from the host for IMF " & rec(j).imf & " (" & st & ")." & vbCrLf & g07_Where()
+                    Exit Function
+            End Select
+        End If
+    Next j
+    Session.Transmit CR
+    If Not g07_WaitItemPrompt(STEP_TIMEOUT) Then
+        sp21_Snap zqs_Path, "after leaving EI"
+        zqs_EditQty = "Did not get back to the order view after leaving EI." & vbCrLf & g07_Where()
+    End If
+
+End Function
+
+' Reopens the order, reads every page, compares every EDITED line with what was typed.  Leaves the order OPEN at its last page (ready to release).
+Private Function zqs_Verify(ByVal ie As String, ByVal ord As String, rec() As sp20_LineRec, ByVal n As Long, tgt() As Long, ByRef nBad As Long, ByRef badTxt As String) As String
+
+    Dim r As String
+    Dim pages As Long
+    Dim detail As String
+    Dim e As String
+    Dim sv() As sp20_LineRec
+    Dim nv As Long
+    Dim j As Long
+    Dim k As Long
+    Dim found As Long
+
+    nBad = 0
+    badTxt = ""
+    r = g07_OpenOrder(ord, pages, detail)
+    If r <> "OK" Then
+        zqs_Verify = "Could not reopen order " & ord & " to check it (" & r & " " & detail & ")."
+        Exit Function
+    End If
+    ReDim sv(1 To 60)
+    nv = 0
+    e = sp20_ReadAllPages(ord, pages, sv, nv)
+    If e <> "" Then zqs_Verify = e: Exit Function
+    For j = 1 To n
+        If rec(j).edited Then
+            found = 0
+            For k = 1 To nv
+                If sv(k).imf = rec(j).imf Then found = k
+            Next k
+            If found = 0 Then
+                If tgt(j) <> 0 Then
+                    nBad = nBad + 1
+                    badTxt = badTxt & "IMF " & rec(j).imf & " not found on the re-read; "
+                End If
+            ElseIf sv(found).qty <> VBA.CStr(tgt(j)) Then
+                nBad = nBad + 1
+                badTxt = badTxt & "IMF " & rec(j).imf & " shows " & sv(found).qty & " (typed " & tgt(j) & "); "
+            End If
+        End If
+    Next j
+
+End Function
+
+' ---------------------------------------------------------------- release
+Private Function zqs_Release(ByVal ord As String) As String
+
+    Const STEP_TIMEOUT = 20
+
+    Dim CR As String
+    Dim released As Boolean
+    Dim ptNote As String
+    Dim st As String
+
+    CR = VBA.Chr(13)
+    If ZQS_PRINT_TICKETS Then
+        zqs_Release = h08c_ReleaseAndPrintOne(ord, released, ptNote)
+        If ptNote <> "" Then zqs_Wr "  note: " & ptNote
+        If zqs_Release <> "" And released Then zqs_Release = "(order " & ord & " WAS released) " & zqs_Release
+        If zqs_Release = "" Then Call a00p_WaitHostQuiet(3, 30)
+        Exit Function
+    End If
+    Session.Transmit "RO" & CR
+    If Not h08d_WaitRows("READY to be RELEASED", STEP_TIMEOUT) Then
+        zqs_Release = "After RO the release question did not appear." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    Session.Transmit "Y" & CR
+    If Not h08d_WaitOrder(30) Then
+        zqs_Release = "After answering Y the host did not return to 'Select Item(s): Quit//'.  Check whether the order was released." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    st = g07_ReadStatus(ord)
+    If st <> "" And VBA.InStr(st, "RELEASED TO FILL") = 0 Then zqs_Release = "(order " & ord & " was released) After the release the order status reads [" & st & "], not RELEASED TO FILL."
+
+End Function
+
+' ---------------------------------------------------------------- the held halves: memory + SplitOrder2ndHalves.csv
+Private Sub zqs_Record(ByVal i As Long, ByVal phase As Long, ByVal ord As String, rec() As sp20_LineRec, ByVal n As Long, tgt() As Long)
+
+    Dim j As Long
+    Dim path As String
+    Dim ok As Boolean
+    Dim hq As Long
+    Dim eq As Long
+    Dim note As String
+    Dim k As Long
+    Dim lines() As String
+    Dim f() As String
+    Dim seen As String
+    Dim nm As String
+
+    path = zqs_HeldPath()
+    nm = zqs_Nm(i)
+    If phase = 1 Then
+        For j = 1 To n
+            If rec(j).edited Then
+                zqs_HeldRec(i) = zqs_HeldRec(i) & rec(j).imf & vbTab & rec(j).origQ & vbTab & tgt(j) & vbTab & rec(j).heldQ & vbTab & rec(j).ui & vbTab & Replace(rec(j).desc, vbTab, " ") & vbLf
+                If ZQS_WRITE_HELD Then
+                    ok = sp20_AppendHeld(path, zqs_IE(i), nm, ord, rec(j).imf, rec(j).desc, rec(j).ui, rec(j).origQ, tgt(j), rec(j).heldQ, "HELD", "")
+                    If Not ok Then zqs_Wr "  IMF " & rec(j).imf & ": NOT RECORDED in the held-halves file  *** EXCEPTION ***"
+                End If
+            End If
+        Next j
+        Exit Sub
+    End If
+    ' phase 2: one ORDER2 row per held line (HeldQty = the quantity now on the second order; 0 when the item is not on it)
+    If Not ZQS_WRITE_HELD Then Exit Sub
+    If zqs_HeldRec(i) = "" Then Exit Sub
+    lines = VBA.Split(zqs_HeldRec(i), vbLf)
+    For k = 0 To UBound(lines)
+        If lines(k) <> "" Then
+            f = VBA.Split(lines(k), vbTab)
+            If UBound(f) >= 5 Then
+                eq = 0
+                note = "item not on the second AutoGen"
+                For j = 1 To n
+                    If rec(j).imf = f(0) Then
+                        If rec(j).outcome = "EDITED" Then
+                            eq = tgt(j)
+                            note = IIf(tgt(j) < VBA.CLng(f(3)), "capped: AutoGen " & rec(j).origQ & ", held " & f(3), "")
+                        ElseIf rec(j).outcome = "KEEP" Then
+                            eq = rec(j).origQ
+                            note = ""
+                        Else
+                            eq = IIf(rec(j).origQ >= 0, rec(j).origQ, 0)
+                            note = "left as the AutoGen made it (" & rec(j).why & ")"
+                        End If
+                    End If
+                Next j
+                ok = zqs_AppendOrder2(path, zqs_IE(i), nm, zqs_O1(i), f(0), f(5), f(4), f(1), f(2), eq, ord, note)
+                If Not ok Then zqs_Wr "  IMF " & f(0) & ": ORDER2 row NOT RECORDED in the held-halves file  *** EXCEPTION ***"
+            End If
+        End If
+    Next k
+
+End Sub
+
+Private Function zqs_HeldOf(ByVal i As Long, ByVal imf As String) As Long
+
+    Dim lines() As String
+    Dim f() As String
+    Dim k As Long
+
+    zqs_HeldOf = -1
+    If zqs_HeldRec(i) = "" Then Exit Function
+    lines = VBA.Split(zqs_HeldRec(i), vbLf)
+    For k = 0 To UBound(lines)
+        If lines(k) <> "" Then
+            f = VBA.Split(lines(k), vbTab)
+            If UBound(f) >= 5 Then
+                If f(0) = imf Then
+                    zqs_HeldOf = VBA.CLng(f(3))
+                    Exit Function
+                End If
+            End If
+        End If
+    Next k
+
+End Function
+
+Private Function zqs_HeldPath() As String
+
+    Dim d As String
+
+    d = ZQS_MSD & "\PARX_Order_Archives\SplitOrder2ndHalves"
+    On Error Resume Next
+    If VBA.Dir(ZQS_MSD & "\PARX_Order_Archives", vbDirectory) = "" Then MkDir ZQS_MSD & "\PARX_Order_Archives"
+    If VBA.Dir(d, vbDirectory) = "" Then MkDir d
+    Err.Clear
+    On Error GoTo 0
+    zqs_HeldPath = d & "\SplitOrder2ndHalves.csv"
+
+End Function
+
+' Same columns as menu option 21 (sp21_AppendOrder2): Date,Time,IE,Area,Order1,IMF,Description,UI,OriginalQty,FirstHalfQty,HeldQty,Status,Order2,Note
+Private Function zqs_AppendOrder2(ByVal path As String, ByVal ie As String, ByVal area As String, ByVal order1 As String, ByVal imf As String, ByVal desc As String, _
+        ByVal ui As String, ByVal origQ As String, ByVal firstQ As String, ByVal q As Long, ByVal newNo As String, ByVal note As String) As Boolean
+
+    Dim ff As Integer
+    Dim isNew As Boolean
+
+    On Error GoTo EH
+    isNew = (VBA.Dir(path) = "")
+    ff = FreeFile
+    Open path For Append As #ff
+    If isNew Then Print #ff, "Date,Time,IE,Area,Order1,IMF,Description,UI,OriginalQty,FirstHalfQty,HeldQty,Status,Order2,Note"
+    Print #ff, VBA.Format(VBA.Date, "yyyy-mm-dd") & "," & VBA.Format(VBA.Time, "hh:nn:ss") & "," & ie & "," & sp20_Q(area) & "," & order1 & "," & imf & "," & _
+               sp20_Q(desc) & "," & ui & "," & origQ & "," & firstQ & "," & q & ",ORDER2," & newNo & "," & sp20_Q(note)
+    Close #ff
+    zqs_AppendOrder2 = True
+    Exit Function
+
+EH:
+    On Error Resume Next
+    Close #ff
+    zqs_AppendOrder2 = False
+
+End Function
+
+' ---------------------------------------------------------------- small helpers
+' Enter at "Select DISTRIBUTION ORDER:" leaves to the Stock Replenishment menu, then back to PRIM.  Returns "" or a message.
+Private Function zqs_LeaveArea() As String
+
+    Session.Transmit VBA.Chr(13)
+    Call g07_WaitPrompt("Replenishment Menu Option:", 20)
+    If Not g07_ReturnToPrim() Then zqs_LeaveArea = "Could not get the host back to the PRIM menu." & vbCrLf & g07_Where()
+
+End Function
+
+Private Function zqs_NoteCount(ByVal note As String, ByVal label As String) As Long
+
+    Dim p As Long
+    Dim s As String
+    Dim d As String
+    Dim k As Long
+
+    p = VBA.InStr(note, label)
+    If p = 0 Then Exit Function
+    s = VBA.Mid(note, p + VBA.Len(label))
+    For k = 1 To VBA.Len(s)
+        If VBA.Mid(s, k, 1) Like "[0-9]" Then
+            d = d & VBA.Mid(s, k, 1)
+        Else
+            Exit For
+        End If
+    Next k
+    If d <> "" Then zqs_NoteCount = VBA.CLng(d)
+
+End Function
+
+Private Function zqs_Join(a() As String, ByVal n As Long) As String
+
+    Dim k As Long
+
+    For k = 1 To n
+        zqs_Join = zqs_Join & IIf(k > 1, ", ", "") & a(k)
+    Next k
+
+End Function
+
+Private Function zqs_Dur(ByVal secs As Double) As String
+
+    Dim s As Long
+
+    If secs < 0 Then secs = 0
+    s = VBA.CLng(secs)
+    zqs_Dur = (s \ 60) & " min " & VBA.Format(s Mod 60, "00") & " s"
+
+End Function
+
+Private Function zqs_LogPath() As String
+
+    Dim d1 As String
+    Dim d2 As String
+
+    d1 = ZQS_MSD & "\PARX_Order_Archives"
+    d2 = d1 & "\Utility_FastSplit_Log"
+    On Error Resume Next
+    If VBA.Dir(d1, vbDirectory) = "" Then MkDir d1
+    If VBA.Dir(d2, vbDirectory) = "" Then MkDir d2
+    Err.Clear
+    On Error GoTo 0
+    zqs_LogPath = d2 & "\FastSplit_Log_" & VBA.Format(VBA.Now, "yyyy-mm-dd_hh-nn-ss") & ".txt"
+
+End Function
+
+Private Sub zqs_Wr(ByVal txt As String)
+
+    Dim s As String
+
+    s = VBA.Format(VBA.Time, "hh:nn:ss") & "  " & txt
+    Debug.Print "FASTSPLIT " & s
+    g07_Log zqs_Path, s
+
+End Sub
+
+' ===== copied helper code (tested Vista Menu module code, all Private) =====
+
+' Order screen is on page 1: reads the item lines of every page into rec(), ending on the last page at the 'Select Item(s): Quit//' prompt.  Returns "" or a STOP message.
+Private Function sp20_ReadAllPages(ByVal orderNo As String, ByVal pages As Long, rec() As sp20_LineRec, ByRef n As Long) As String
+
+    Const STEP_TIMEOUT = 20
+
+    Dim k As Long
+    Dim pre As String
+
+    sp20_WaitStable 6
+    sp20_ReadItemRows rec, n
+    For k = 2 To pages
+        pre = g07_ScreenKey()
+        Session.Transmit VBA.Chr(13)
+        If Not g07_WaitChange(pre, STEP_TIMEOUT) Then
+            sp20_ReadAllPages = "The screen did not change when paging to page " & k & " of " & pages & "."
+            Exit Function
+        End If
+        If Not sp20_WaitPage(orderNo, k, STEP_TIMEOUT) Then
+            sp20_ReadAllPages = "Page " & k & " of " & pages & " did not appear." & vbCrLf & g07_Where()
+            Exit Function
+        End If
+        sp20_WaitStable 6
+        sp20_ReadItemRows rec, n
+    Next k
+    If Not g07b_WaitState("ORDER", STEP_TIMEOUT) Then
+        sp20_ReadAllPages = "The 'Select Item(s): Quit//' prompt did not appear on the last page." & vbCrLf & g07_Where()
+    End If
+
+End Function
+
+' True when the order screen shows "Page: k of N" for this order.
+Private Function sp20_WaitPage(ByVal orderNo As String, ByVal want As Long, ByVal timeoutSec As Double) As Boolean
+
+    Dim t0 As Double
+    Dim cur As Long
+    Dim tot As Long
+
+    t0 = Timer
+    Do
+        If g07_ReadPage(orderNo, cur, tot) Then
+            If cur = want Then
+                sp20_WaitPage = True
+                Exit Function
+            End If
+        End If
+        g07_Pump "more actions"
+    Loop While g07_Elapsed(t0) < timeoutSec
+
+End Function
+
+' Waits until the screen has not changed for two checks in a row (about 2 seconds), or the time is up.  The string waited for never appears, so each check lasts 1 second.
+Private Sub sp20_WaitStable(ByVal maxSec As Double)
+
+    Dim t0 As Double
+    Dim k1 As String
+    Dim k2 As String
+    Dim same As Long
+
+    t0 = Timer
+    k1 = g07_ScreenKey()
+    Do
+        g07_Pump "@@never@@"
+        k2 = g07_ScreenKey()
+        If k2 = k1 Then
+            same = same + 1
+        Else
+            same = 0
+            k1 = k2
+        End If
+    Loop While same < 2 And g07_Elapsed(t0) < maxSec
+
+End Sub
+
+' Adds the item lines on the screen: "DESCRIPTION (#IMF)  UI  ORDERED  CONVFACT  QTY ONHAND".  A line seen twice (same IMF) is kept once.
+Private Sub sp20_ReadItemRows(rec() As sp20_LineRec, ByRef n As Long)
+
+    Dim r As Long
+    Dim t As String
+    Dim p As Long
+    Dim q As Long
+    Dim imf As String
+    Dim rest As String
+    Dim tok() As String
+    Dim j As Long
+    Dim dup As Boolean
+
+    For r = 0 To 40
+        t = g07_RowText(r)
+        p = VBA.InStr(t, "(#")
+        If p > 1 Then
+            q = VBA.InStr(p, t, ")")
+            If q > p + 2 Then
+                imf = VBA.Mid(t, p + 2, q - p - 2)
+                If imf <> "" And Not (imf Like "*[!0-9]*") Then
+                    rest = VBA.Trim(VBA.Mid(t, q + 1))
+                    Do While VBA.InStr(rest, "  ") > 0
+                        rest = VBA.Replace(rest, "  ", " ")
+                    Loop
+                    tok = VBA.Split(rest, " ")
+                    If UBound(tok) >= 3 Then
+                        dup = False
+                        For j = 1 To n
+                            If rec(j).imf = imf Then dup = True
+                        Next j
+                        If Not dup Then
+                            n = n + 1
+                            If n > UBound(rec) Then ReDim Preserve rec(1 To UBound(rec) * 2)
+                            rec(n).imf = imf
+                            rec(n).desc = VBA.Trim(VBA.Left(t, p - 1))
+                            rec(n).ui = tok(0)
+                            rec(n).qty = tok(1)
+                            rec(n).cf = tok(2)
+                        End If
+                    End If
+                End If
+            End If
+        End If
+    Next r
+
+End Sub
+
+' Appends one row to the held-halves file (append only; for one order + IMF the LAST row's Status wins: HELD = order it in the second order,
+' VOID / CHECK / UNVERIFIED = do NOT order it automatically).
+' Columns: Date,Time,IE,Area,Order1,IMF,Description,UI,OriginalQty,FirstHalfQty,HeldQty,Status,Order2,Note
+Private Function sp20_AppendHeld(ByVal path As String, ByVal ie As String, ByVal area As String, ByVal orderNo As String, ByVal imf As String, _
+        ByVal desc As String, ByVal ui As String, ByVal origQ As Long, ByVal firstQ As Long, ByVal heldQ As Long, _
+        ByVal status As String, ByVal note As String) As Boolean
+
+    Dim ff As Integer
+    Dim isNew As Boolean
+
+    On Error GoTo EH
+    isNew = (VBA.Dir(path) = "")
+    ff = FreeFile
+    Open path For Append As #ff
+    If isNew Then Print #ff, "Date,Time,IE,Area,Order1,IMF,Description,UI,OriginalQty,FirstHalfQty,HeldQty,Status,Order2,Note"
+    Print #ff, VBA.Format(VBA.Date, "yyyy-mm-dd") & "," & VBA.Format(VBA.Time, "hh:nn:ss") & "," & ie & "," & sp20_Q(area) & "," & orderNo & "," & imf & "," & _
+               sp20_Q(desc) & "," & ui & "," & origQ & "," & firstQ & "," & heldQ & "," & status & ",," & sp20_Q(note)
+    Close #ff
+    sp20_AppendHeld = True
+    Exit Function
+
+EH:
+    On Error Resume Next
+    Close #ff
+    sp20_AppendHeld = False
+
+End Function
+
+Private Function sp20_Q(ByVal s As String) As String
+
+    sp20_Q = """" & VBA.Replace(s, """", """""") & """"
+
+End Function
+
+' v105: the Normal pack of an item for the split (pack file Normal? = YES, above 1, and the item is not exempt in this secondary).  1 = single units.
+Private Function sp22_Pack(ByVal ie As String, ByVal imf As String) As Long
+
+    Dim nrm As Double
+
+    sp22_Pack = 1
+    If g07n_IsExempt(ie, imf) Then Exit Function
+    nrm = g07n_NormalSize(imf)
+    If nrm > 1 Then sp22_Pack = VBA.CLng(nrm)
+
+End Function
+
+' v105: first half / held half of one order line, respecting the Normal pack.  Single units (pack 1, exempt or unknown): first = larger half, 1 stays 1 (as before).
+' With a pack above 1: the quantity must be whole packages; first = larger half of the packages, held = the rest (72 of pack 24 = 48 + 24); ONE package stays whole.
+' Returns False (line left alone, why = reason) when the quantity is not whole packages or is only one package.
+Private Function sp22_SplitQty(ByVal ie As String, ByVal imf As String, ByVal qn As Long, ByRef firstQ As Long, ByRef heldQ As Long, ByRef why As String) As Boolean
+
+    Dim pk As Long
+    Dim packs As Long
+
+    pk = sp22_Pack(ie, imf)
+    why = ""
+    If pk <= 1 Then
+        firstQ = (qn + 1) \ 2
+        heldQ = qn \ 2
+        sp22_SplitQty = (heldQ >= 1)
+        If Not sp22_SplitQty Then why = "QTY_BELOW_2"
+        Exit Function
+    End If
+    If qn Mod pk <> 0 Then
+        why = "NOT_WHOLE_PACKAGES (quantity " & qn & ", Normal pack " & pk & ")"
+        Exit Function
+    End If
+    packs = qn \ pk
+    If packs < 2 Then
+        why = "ONE_PACKAGE_STAYS_WHOLE (Normal pack " & pk & ")"
+        Exit Function
+    End If
+    firstQ = ((packs + 1) \ 2) * pk
+    heldQ = (packs \ 2) * pk
+    sp22_SplitQty = True
+
+End Function
+
+' v105: rounds a quantity DOWN to whole Normal packages (single units: unchanged).  Used for option 21 when the second order is capped at the new AutoGen quantity.
+Private Function sp22_PackFloor(ByVal ie As String, ByVal imf As String, ByVal q As Double) As Double
+
+    Dim pk As Long
+
+    pk = sp22_Pack(ie, imf)
+    If pk <= 1 Then
+        sp22_PackFloor = q
+    Else
+        sp22_PackFloor = VBA.Int(q / pk) * pk
+    End If
+
+End Function
+
+' Same keystrokes as option 6 / f06_SecondaryAutoGenMacro for ONE area (SEC, Enter, `IE, AUT, Y, ^, Enter), but each step waits for the host and the screen after AUT
+' and after Y is written to the log, so the first live run shows exactly what the host asked.  Ends wherever the host is; the caller returns to PRIM.
+Private Function sp21_AutoGen(ByVal ie As String, ByVal logPath As String) As String
+
+    Const STEP_TIMEOUT = 20
+
+    Dim CR As String
+    Dim pre As String
+
+    CR = VBA.Chr(13)
+    sp21_Step = "IE " & ie & ": AutoGen - SEC"
+    Session.Transmit "SEC" & CR
+    If Not Session.WaitForString("Select STATION NUMBER", STEP_TIMEOUT) Then
+        sp21_AutoGen = "AutoGen: the station number prompt did not appear after SEC." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    Session.Transmit CR
+    If Not Session.WaitForString("Select Secondary Inventory Point:", STEP_TIMEOUT) Then
+        sp21_AutoGen = "AutoGen: the location prompt did not appear." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    Session.Transmit "`" & ie & CR
+    If Not Session.WaitForString("Select Secondary Inventory Point Main Menu Option:", STEP_TIMEOUT) Then
+        sp21_AutoGen = "AutoGen: IE " & ie & " was not accepted by the host." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    sp21_Step = "IE " & ie & ": AutoGen - AUT"
+    pre = g07_ScreenKey()
+    Session.Transmit "AUT" & CR
+    If Not g07_WaitChange(pre, STEP_TIMEOUT) Then
+        sp21_Snap logPath, "AutoGen: nothing happened after AUT"
+        sp21_AutoGen = "AutoGen: the screen did not change after AUT." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    sp20_WaitStable 6
+    sp21_Snap logPath, "AutoGen: screen after AUT"
+    sp21_Step = "IE " & ie & ": AutoGen - Y"
+    pre = g07_ScreenKey()
+    Session.Transmit "Y" & CR
+    If Not g07_WaitChange(pre, STEP_TIMEOUT) Then
+        sp21_Snap logPath, "AutoGen: nothing happened after Y"
+        sp21_AutoGen = "AutoGen: the screen did not change after Y." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    sp20_WaitStable 10
+    sp21_Snap logPath, "AutoGen: screen after Y"
+    Session.Transmit "^" & CR
+    Session.Transmit CR
+
+End Function
+
+' Time-stamped line in the run log and in the Immediate window.
+Private Sub sp21_Log(ByVal path As String, ByVal txt As String)
+
+    Dim s As String
+
+    s = VBA.Format(VBA.Time, "hh:nn:ss") & "  " & txt
+    Debug.Print "SPLIT21 " & s
+    g07_Log path, s
+
+End Sub
+
+' Writes the visible screen (every non-blank row) into the log.
+Private Sub sp21_Snap(ByVal path As String, ByVal label As String)
+
+    Dim r As Long
+    Dim t As String
+
+    On Error Resume Next
+    sp21_Log path, "  SCREEN SNAPSHOT (" & label & "):"
+    For r = 0 To 30
+        t = VBA.RTrim(g07_RowText(r))
+        If t <> "" Then g07_Log path, "      | " & t
+    Next r
+    g07_Log path, "      cursor row " & Session.CursorRow & ", column " & Session.CursorColumn
+
+End Sub
+
+' v64: waits until the host has stopped changing the screen: the whole screen text + cursor (g07_ScreenKey) is read once a second and must be
+' identical for quietSec seconds in a row.  True = quiet; False = still changing after maxSec seconds (or an error).  Read only: sends nothing.
+Private Function a00p_WaitHostQuiet(ByVal quietSec As Long, ByVal maxSec As Long) As Boolean
+
+    Dim t0 As Date
+    Dim lastKey As String
+    Dim k As String
+    Dim stable As Long
+    Dim ok As Boolean
+
+    On Error GoTo EH
+    t0 = VBA.Now
+    lastKey = g07_ScreenKey()
+    stable = 0
+    Do
+        ok = Session.WaitForString("~~P1_QUIET_NO_MATCH~~", 1)
+        k = g07_ScreenKey()
+        If k = lastKey Then
+            stable = stable + 1
+        Else
+            stable = 0
+            lastKey = k
+        End If
+        If stable >= quietSec Then
+            a00p_WaitHostQuiet = True
+            Exit Function
+        End If
+    Loop While VBA.DateDiff("s", t0, VBA.Now) < maxSec
+    Exit Function
+
+EH:
+    a00p_WaitHostQuiet = False
+
+End Function
+
+' One order, host at its last page ("Select Item(s): Quit//").  Releases it and prints it to I5045, SEC and the screen.
+' released becomes True once the host has accepted the release.  Returns "" or a STOP message.
+Private Function h08c_ReleaseAndPrintOne(ByVal orderNo As String, ByRef released As Boolean, ByRef ptNote As String) As String
+
+    Const STEP_TIMEOUT = 20
+
+    Dim CR As String
+    Dim st As String
+    Dim w As String
+
+    CR = VBA.Chr(13)
+    released = False
+    ptNote = ""
+
+    ' 1. release
+    Session.Transmit "RO" & CR
+    If Not h08d_WaitRows("READY to be RELEASED", STEP_TIMEOUT) Then
+        h08c_ReleaseAndPrintOne = "After RO the release question did not appear." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    Session.Transmit "Y" & CR
+    If Not h08d_WaitOrder(30) Then
+        h08c_ReleaseAndPrintOne = "After answering Y the host did not return to 'Select Item(s): Quit//'.  Check whether the order was released." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    released = True
+    st = g07_ReadStatus(orderNo)
+    If st <> "" And VBA.InStr(st, "RELEASED TO FILL") = 0 Then
+        h08c_ReleaseAndPrintOne = "After the release the order status reads [" & st & "], not RELEASED TO FILL."
+        Exit Function
+    End If
+    If st = "" Then ptNote = "status after release could not be read"
+
+    ' 2. print to I5045
+    Session.Transmit "PT" & CR
+    If Not g07_WaitPrompt("EVICE: HOME//", STEP_TIMEOUT) Then
+        h08c_ReleaseAndPrintOne = "The DEVICE prompt did not appear (print to I5045)." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    Session.Transmit "I5045" & CR
+    If Not h08d_WaitStartTime(STEP_TIMEOUT) Then
+        h08c_ReleaseAndPrintOne = "The start-time question did not appear after device I5045." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    Session.Transmit CR
+    If Not h08d_WaitOrder(30) Then
+        h08c_ReleaseAndPrintOne = "After printing to I5045 the host did not return to 'Select Item(s): Quit//'." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+
+    ' 3. print to SEC (print server memory)
+    Session.Transmit "PT" & CR
+    If Not g07_WaitPrompt("EVICE: HOME//", STEP_TIMEOUT) Then
+        h08c_ReleaseAndPrintOne = "The DEVICE prompt did not appear (print to SEC)." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    Session.Transmit "SEC" & CR
+    w = h08d_WaitChooseOrStart(STEP_TIMEOUT)
+    If w = "CHOOSE" Then
+        Session.Transmit "1" & CR
+        If Not h08d_WaitStartTime(STEP_TIMEOUT) Then
+            h08c_ReleaseAndPrintOne = "The start-time question did not appear after choosing 1 for device SEC." & vbCrLf & g07_Where()
+            Exit Function
+        End If
+    ElseIf w <> "START" Then
+        h08c_ReleaseAndPrintOne = "Neither the 'Choose' menu nor the start-time question appeared after device SEC." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    Session.Transmit CR
+    If Not h08d_WaitOrder(30) Then
+        h08c_ReleaseAndPrintOne = "After printing to SEC the host did not return to 'Select Item(s): Quit//'." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+
+    ' 4. the picking ticket on the screen (same helper as option 8b)
+    w = ""
+    h08c_ReleaseAndPrintOne = g07e_PrintTicket(w)
+    If w <> "" Then ptNote = IIf(ptNote = "", w, ptNote & "; " & w)
+
+End Function
+
+' True when one of the rows around the cursor contains frag (a prompt that may have text after it)
+Private Function h08d_WaitRows(ByVal frag As String, ByVal timeoutSec As Double) As Boolean
+
+    Dim t0 As Double
+    Dim r As Long
+    Dim k As Long
+
+    t0 = Timer
+    Do
+        r = Session.CursorRow
+        For k = -2 To 1
+            If VBA.InStr(g07_RowText(r + k), frag) > 0 Then
+                h08d_WaitRows = True
+                Exit Function
+            End If
+        Next k
+        g07_Pump frag
+    Loop While g07_Elapsed(t0) < timeoutSec
+
+End Function
+
+' The "Requested Start Time: NOW//" question is at the cursor
+Private Function h08d_WaitStartTime(ByVal timeoutSec As Double) As Boolean
+
+    Dim t0 As Double
+
+    t0 = Timer
+    Do
+        If g07_PromptShown("Start Time: NOW//") Then
+            h08d_WaitStartTime = True
+            Exit Function
+        End If
+        g07_Pump "NOW//"
+    Loop While g07_Elapsed(t0) < timeoutSec
+
+End Function
+
+' After device SEC: returns "CHOOSE" (a "Choose 1-2>" menu), "START" (straight to the start time) or ""
+Private Function h08d_WaitChooseOrStart(ByVal timeoutSec As Double) As String
+
+    Dim t0 As Double
+    Dim r As Long
+    Dim k As Long
+    Dim t As String
+    Dim p As Long
+
+    t0 = Timer
+    Do
+        If g07_PromptShown("Start Time: NOW//") Then
+            h08d_WaitChooseOrStart = "START"
+            Exit Function
+        End If
+        r = Session.CursorRow
+        For k = -1 To 1
+            t = g07_RowText(r + k)
+            p = VBA.InStrRev(t, ">")
+            If p > 0 And VBA.InStr(t, "hoose") > 0 Then
+                If VBA.Trim(VBA.Mid(t, p + 1)) = "" Then
+                    h08d_WaitChooseOrStart = "CHOOSE"
+                    Exit Function
+                End If
+            End If
+        Next k
+        g07_Pump ">"
+    Loop While g07_Elapsed(t0) < timeoutSec
+
+End Function
+
+' Waits for "Select Item(s): Quit//"; answers a "Press RETURN" pause with Enter (at most 5 times)
+Private Function h08d_WaitOrder(ByVal timeoutSec As Double) As Boolean
+
+    Dim t0 As Double
+    Dim lastSent As String
+    Dim sent As Long
+
+    t0 = Timer
+    Do
+        If g07b_State() = "ORDER" Then
+            h08d_WaitOrder = True
+            Exit Function
+        End If
+        If g07_PauseShown() Then
+            If g07_ScreenKey() <> lastSent And sent < 5 Then
+                sent = sent + 1
+                lastSent = g07_ScreenKey()
+                Session.Transmit VBA.Chr(13)
+            End If
+        End If
+        g07_Pump "Quit//"
+    Loop While g07_Elapsed(t0) < timeoutSec
+
+End Function
+
+' The number the host shows as the current default at the QTY prompt, e.g. "...ISSUE): 3//" -> "3".
+' Returns "" if it cannot be read.
+Private Function g07b_PromptNumber() As String
+    Dim attempt As Long
+    Dim v As String
+
+    ' The prompt text can arrive a moment before its default value, so if the number
+    ' is not there yet, let the terminal receive more host data and look again.
+    For attempt = 1 To 4
+        v = g07b_ReadPromptNumber()
+        If v <> "" Then
+            g07b_PromptNumber = v
+            Exit Function
+        End If
+        g07b_Pump "//"
+    Next attempt
+End Function
+
+Private Function g07b_ReadPromptNumber() As String
+    Dim k As Variant
+    Dim t As String
+    Dim p As Long
+    Dim q As Long
+    Dim v As String
+
+    For Each k In Array(0, -1, 1)
+        t = g07b_RowText(Session.CursorRow + CLng(k))
+        p = VBA.InStr(t, "ISSUE):")
+        If p > 0 Then
+            q = VBA.InStr(p, t, "//")
+            If q > p Then
+                v = VBA.Trim(VBA.Mid(t, p + 7, q - (p + 7)))
+                If v <> "" And VBA.IsNumeric(v) Then
+                    g07b_ReadPromptNumber = v
+                    Exit Function
+                End If
+            End If
+        End If
+    Next k
+End Function
+
+Private Function g07b_RowText(ByVal r As Long) As String
+    If r < 1 Then Exit Function
+    On Error Resume Next
+    g07b_RowText = Session.GetText(r, 1, r, Session.DisplayColumns)
+    If Err.Number <> 0 Then g07b_RowText = ""
+    Err.Clear
+End Function
+
+' What is the host showing right now at the cursor?
+Private Function g07b_State() As String
+
+    Dim r As Long
+    Dim t As String
+    Dim p As Long
+    Dim tw As String
+
+    r = Session.CursorRow
+    t = g07b_RowText(r)
+    tw = g07b_RowText(r - 1) & "|" & t & "|" & g07b_RowText(r + 1)
+
+    If VBA.InStr(t, "Item(s): Quit//") > 0 Then
+        g07b_State = "ORDER"
+    ElseIf VBA.InStr(t, "OK? No//") > 0 Then
+        g07b_State = "OKNO"
+    ElseIf VBA.InStr(t, "OK? Yes//") > 0 Then
+        g07b_State = "OKYES"
+    ElseIf VBA.InStr(tw, "(PRIMARY UNIT OF ISSUE):") > 0 Then
+        g07b_State = "QTY"
+    Else
+        p = VBA.InStr(t, "ITEM NO.:")
+        If p > 0 Then
+            If VBA.Trim(VBA.Mid(t, p + VBA.Len("ITEM NO.:"))) = "" Then g07b_State = "ITEM"
+        End If
+    End If
+
+End Function
+
+' Snapshot of the cursor row and the two rows above it
+Private Function g07b_Key() As String
+    Dim r As Long
+    r = Session.CursorRow
+    g07b_Key = r & "|" & g07b_RowText(r - 2) & "|" & g07b_RowText(r - 1) & "|" & g07b_RowText(r)
+End Function
+
+' True if "??" is on one of the three rows above the cursor
+Private Function g07b_BadAbove() As Boolean
+    Dim r As Long
+    Dim k As Long
+    r = Session.CursorRow
+    For k = 1 To 3
+        If VBA.InStr(g07b_RowText(r - k), "??") > 0 Then
+            g07b_BadAbove = True
+            Exit Function
+        End If
+    Next k
+End Function
+
+' Lets the terminal receive host data. A busy DoEvents loop does NOT do this in
+' Reflection (the screen freezes until the macro ends), so every wait goes through
+' WaitForString, which does process host output.  Costs at most 1 second per call.
+Private Sub g07b_Pump(ByVal txt As String)
+    Dim dummy As Boolean
+    dummy = Session.WaitForString(txt, 1)
+End Sub
+
+Private Sub g07b_PumpFor(ByVal want As String)
+    Select Case want
+        Case "ITEM":  g07b_Pump "elect ITEM NO.:"
+        Case "QTY":   g07b_Pump "QTY.(PRIMARY UNIT OF ISSUE):"
+        Case "ORDER": g07b_Pump "elect Item(s): Quit//"
+        Case Else:    g07b_Pump "OK? "
+    End Select
+End Sub
+
+Private Function g07b_Elapsed(ByVal t0 As Double) As Double
+    Dim d As Double
+    d = Timer - t0
+    If d < 0 Then d = d + 86400      ' crossed midnight
+    g07b_Elapsed = d
+End Function
+
+' After an IMF is sent: wait for OKNO / OKYES / QTY, or a fresh prompt (BAD = ??).
+Private Function g07b_WaitFirst(ByVal imf As String, ByVal pre As String, ByVal timeoutSec As Double) As String
+
+    Dim t0 As Double
+    Dim echoSeen As Boolean
+    Dim s As String
+
+    t0 = Timer
+    Do
+        s = g07b_State()
+        Select Case s
+            Case "OKNO", "OKYES", "QTY"
+                g07b_WaitFirst = s
+                Exit Function
+            Case "ITEM"
+                ' ignore the OLD prompt that was on screen before we typed
+                If echoSeen Or g07b_Key() <> pre Then
+                    If g07b_BadAbove() Then
+                        g07b_WaitFirst = "BAD"
+                    Else
+                        g07b_WaitFirst = "ITEM"
+                    End If
+                    Exit Function
+                End If
+            Case Else
+                If VBA.InStr(g07b_RowText(Session.CursorRow), imf) > 0 Then echoSeen = True
+        End Select
+        g07b_Pump "OK? "
+    Loop While g07b_Elapsed(t0) < timeoutSec
+
+    g07b_WaitFirst = "TIMEOUT"
+
+End Function
+
+Private Function g07b_WaitState(ByVal want As String, ByVal timeoutSec As Double) As Boolean
+
+    Dim t0 As Double
+
+    t0 = Timer
+    Do
+        If g07b_State() = want Then
+            g07b_WaitState = True
+            Exit Function
+        End If
+        g07b_PumpFor want
+    Loop While g07b_Elapsed(t0) < timeoutSec
+
+End Function
+
+' The folder holding the discrepancy CSV files (only this folder; sub folders are ignored).
+Private Function g07a_Folder() As String
+    g07a_Folder = "C:\Users\VHAPHOKeyJ\OneDrive - Department of Veterans Affairs\My Documents\MSD\PARX_Discrepancy_Issues"
+End Function
+
+' Types ?? and reads the "Choose from:" list (page by page if the host pauses), like g07_ReadList,
+' but keeps the orders whose row is a REGULAR ORDER dated today with status wantTxt.
+' which = "POST": only the LAST such order is kept.  Returns "" or a STOP message.
+Private Function g07e_ReadList(ByVal wantTxt As String, ByVal which As String, sel() As String, _
+        ByRef nSel As Long, ByRef note As String) As String
+
+    Const STEP_TIMEOUT = 20
+
+    Dim pre As String
+    Dim t0 As Double
+    Dim seen As String
+    Dim cnt(1 To 5) As Long
+    Dim ok As Boolean
+    Dim CR As String
+
+    CR = VBA.Chr(13)
+    ReDim sel(1 To 20)
+    nSel = 0
+    seen = "|"
+
+    pre = g07_ScreenKey()
+    Session.Transmit "??" & CR
+    t0 = Timer
+    Do
+        If g07_ScreenKey() <> pre Then
+            If g07_ListEnd() And g07_PromptShown("ISTRIBUTION ORDER:") Then
+                g07e_CollectRows wantTxt, seen, sel, nSel, cnt
+                ok = True
+                Exit Do
+            ElseIf g07_PauseShown() Then
+                g07e_CollectRows wantTxt, seen, sel, nSel, cnt
+                pre = g07_ScreenKey()
+                Session.Transmit CR
+                t0 = Timer
+            End If
+        End If
+        g07_Pump "ISTRIBUTION ORDER:"
+    Loop While g07_Elapsed(t0) < STEP_TIMEOUT
+
+    If Not ok Then
+        g07e_ReadList = "The 'Choose from:' list did not finish appearing." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    If cnt(1) = 0 Then
+        If g07m_NoOrderNumberOnScreen() Then
+            note = "list: 0 orders (the host shows an EMPTY list: no order number on the screen; treated as no orders)"
+            Exit Function
+        End If
+        g07e_ReadList = "Could not read any order rows from the list." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+
+    If which = "POST" And nSel > 1 Then
+        sel(1) = sel(nSel)
+        nSel = 1
+    End If
+
+    note = "list: " & cnt(1) & " orders; " & nSel & " with status " & wantTxt & " dated today" & _
+           " (today, other status " & cnt(5) & ", not regular " & cnt(3) & ", earlier day " & cnt(4) & ")"
+
+End Function
+
+' Adds the order rows currently on screen.  cnt(): 1 seen, 2 matches, 3 not REGULAR ORDER,
+' 4 regular but not dated today, 5 regular, today, other status.
+Private Sub g07e_CollectRows(ByVal wantTxt As String, ByRef seen As String, sel() As String, _
+        ByRef nSel As Long, ByRef cnt() As Long)
+
+    Dim r As Long
+    Dim startRow As Long
+    Dim endRow As Long
+    Dim t As String
+    Dim p As Long
+    Dim q As Long
+    Dim sp As Long
+    Dim before As String
+    Dim tok As String
+    Dim after As String
+
+    startRow = 0
+    endRow = 40
+    For r = 0 To 40
+        If VBA.InStr(g07_RowText(r), "hoose from:") > 0 Then startRow = r + 1
+    Next r
+    For r = startRow To 40
+        If VBA.InStr(g07_RowText(r), "ou may enter a new") > 0 Then
+            endRow = r - 1
+            Exit For
+        End If
+    Next r
+
+    For r = startRow To endRow
+        t = g07_RowText(r)
+        p = VBA.InStr(t, "644-")
+        If p > 1 Then
+            before = VBA.Trim(VBA.Left(t, p - 1))
+            sp = VBA.InStrRev(before, " ")
+            tok = VBA.Mid(before, sp + 1)
+            If VBA.Len(tok) >= 5 And Not (tok Like "*[!0-9]*") Then
+                If VBA.InStr(seen, "|" & tok & "|") = 0 Then
+                    seen = seen & tok & "|"
+                    cnt(1) = cnt(1) + 1
+                    q = VBA.InStr(t, "REGULAR ORDER")
+                    If q = 0 Then
+                        cnt(3) = cnt(3) + 1
+                    ElseIf VBA.InStr(t, VBA.Format(VBA.Date, "mm-dd-yy")) = 0 Then
+                        cnt(4) = cnt(4) + 1
+                    Else
+                        after = VBA.UCase(VBA.Trim(VBA.Mid(t, q + VBA.Len("REGULAR ORDER"))))
+                        If g07e_StatusMatches(after, wantTxt, t) Then
+                            nSel = nSel + 1
+                            If nSel > UBound(sel) Then ReDim Preserve sel(1 To UBound(sel) * 2)
+                            sel(nSel) = tok
+                            cnt(2) = cnt(2) + 1
+                        Else
+                            cnt(5) = cnt(5) + 1
+                        End If
+                    End If
+                End If
+            End If
+        End If
+    Next r
+
+End Sub
+
+' True when the status text of a list row is wantTxt.  A row that reaches the right edge of the
+' screen is wrapped by the host (e.g. "RELEASED TO FIL" and then "L" on the next line, seen with
+' the longer location name PAR TEST), so a status that is the START of wantTxt (4 or more characters)
+' on a full-width row also counts.
+Private Function g07e_StatusMatches(ByVal after As String, ByVal wantTxt As String, ByVal rowText As String) As Boolean
+
+    If VBA.InStr(after, wantTxt) > 0 Then
+        g07e_StatusMatches = True
+        Exit Function
+    End If
+    If VBA.Len(after) >= 4 And VBA.Len(after) < VBA.Len(wantTxt) Then
+        If VBA.Left(wantTxt, VBA.Len(after)) = after Then
+            If VBA.Len(VBA.RTrim(rowText)) >= Session.DisplayColumns - 2 Then g07e_StatusMatches = True
+        End If
+    End If
+
+End Function
+
+' Host is at "Select Item(s): Quit//" on the last page.  Types PT and takes the screen
+' (Enter at "DEVICE: HOME//").  Returns "" or a STOP message.  note is "" when the ticket was
+' printed, or a short text when the ticket was not offered.
+Private Function g07e_PrintTicket(ByRef note As String) As String
+
+    Dim CR As String
+
+    CR = VBA.Chr(13)
+    note = ""
+    Session.Transmit "PT" & CR
+    ' (screen rows read without their first character, so "DEVICE" is matched as "EVICE")
+    If g07_WaitPrompt("EVICE: HOME//", 10) Then
+        Session.Transmit CR
+        g07e_PrintTicket = g07e_AdvanceTicket()
+    Else
+        note = "no picking ticket offered, order screen pages only"
+        If Not g07b_WaitState("ORDER", 10) Then
+            g07e_PrintTicket = "After PT the host did not return to 'Select Item(s): Quit//'." & vbCrLf & g07_Where()
+        End If
+    End If
+
+End Function
+
+' After Enter at DEVICE the picking ticket scrolls on the screen and the host stops after every
+' page with "Press RETURN to continue, '^' to exit:" and again at the end with "<Press RETURN to
+' continue>".  Sends one Enter per pause screen until "Select Item(s): Quit//" is back.
+' Returns "" or a STOP message.
+Private Function g07e_AdvanceTicket() As String
+
+    Const MAX_ENTERS = 150
+    Const IDLE_TIMEOUT = 120
+
+    Dim CR As String
+    Dim t0 As Double
+    Dim lastSent As String
+    Dim sent As Long
+
+    CR = VBA.Chr(13)
+    t0 = Timer
+    Do
+        If g07b_State() = "ORDER" Then Exit Function
+        If g07_PauseShown() Then
+            If g07_ScreenKey() <> lastSent Then
+                sent = sent + 1
+                If sent > MAX_ENTERS Then
+                    g07e_AdvanceTicket = "Too many Enters while the picking ticket was running." & vbCrLf & g07_Where()
+                    Exit Function
+                End If
+                lastSent = g07_ScreenKey()
+                Session.Transmit CR
+                t0 = Timer
+            End If
+        End If
+        g07_Pump "ontinue"
+    Loop While g07_Elapsed(t0) < IDLE_TIMEOUT
+
+    g07e_AdvanceTicket = "The picking ticket did not finish (no 'Select Item(s): Quit//' after it)." & vbCrLf & g07_Where()
+
+End Function
+
+' Splits one CSV line into fld(1..30) (quotes respected).  Returns the number of fields (max 30).
+Private Function g07h_SplitCsv(ByVal s As String, fld() As String) As Long
+
+    Dim n As Long
+    Dim i As Long
+    Dim c As String
+    Dim cur As String
+    Dim inQ As Boolean
+
+    ReDim fld(1 To 30)
+    i = 1
+    Do While i <= VBA.Len(s)
+        c = VBA.Mid(s, i, 1)
+        If inQ Then
+            If c = """" Then
+                If VBA.Mid(s, i + 1, 1) = """" Then
+                    cur = cur & """"
+                    i = i + 1
+                Else
+                    inQ = False
+                End If
+            Else
+                cur = cur & c
+            End If
+        ElseIf c = """" Then
+            inQ = True
+        ElseIf c = "," Then
+            n = n + 1
+            If n <= 30 Then fld(n) = cur
+            cur = ""
+        Else
+            cur = cur & c
+        End If
+        i = i + 1
+    Loop
+    n = n + 1
+    If n <= 30 Then fld(n) = cur
+    If n > 30 Then n = 30
+    g07h_SplitCsv = n
+
+End Function
+
+' A plain number from CSV text: the value, or -1 when the text is blank or not a number.
+Private Function g07h_Num(ByVal s As String) As Double
+
+    s = VBA.Trim(s)
+    g07h_Num = -1
+    If s = "" Then Exit Function
+    If s Like "*[!0-9.]*" Then Exit Function
+    If VBA.IsNumeric(s) Then g07h_Num = VBA.Val(s)
+
+End Function
+
+' v61: reads <MSD>\Inputs\PrimaryStorageManufacturerUoI.csv (columns IMF, PSMUOI, Unit; one row per pack level) into the module arrays.
+' Read only.  Used by 7b ONLY when column E (UOI) of the area's discrepancy CSV is blank.  File missing or unreadable = no pack sizes (same as before v61).
+Private Sub g07n_PackLoad()
+
+    Dim p As String
+    Dim ln() As String
+    Dim n As Long
+    Dim i As Long
+    Dim f() As String
+    Dim nF As Long
+    Dim im As String
+    Dim v As Double
+
+    On Error GoTo EH
+    g07n_PkN = 0
+    g07n_PkHasNorm = False
+    ReDim g07n_PkImf(1 To 1)
+    ReDim g07n_PkNum(1 To 1)
+    ReDim g07n_PkNorm(1 To 1)
+    p = g07a_Folder()
+    p = VBA.Left(p, VBA.InStrRev(p, "\") - 1) & "\Inputs\PrimaryStorageManufacturerUoI.csv"
+    If VBA.Dir(p) = "" Then Exit Sub
+    If Not g07_LoadCsv(p, ln, n) Then Exit Sub
+    If n < 2 Then Exit Sub
+    ReDim g07n_PkImf(1 To n)
+    ReDim g07n_PkNum(1 To n)
+    ReDim g07n_PkNorm(1 To n)
+    nF = g07h_SplitCsv(ln(1), f)
+    If nF >= 4 Then
+        If VBA.LCase(VBA.Trim(f(4))) = "normal?" Then g07n_PkHasNorm = True
+    End If
+    For i = 2 To n
+        nF = g07h_SplitCsv(ln(i), f)
+        If nF >= 2 Then
+            im = VBA.Trim(f(1))
+            v = g07h_Num(f(2))
+            If im <> "" And Not (im Like "*[!0-9]*") And v > 0 Then
+                g07n_PkN = g07n_PkN + 1
+                g07n_PkImf(g07n_PkN) = im
+                g07n_PkNum(g07n_PkN) = v
+                g07n_PkNorm(g07n_PkN) = False
+                If g07n_PkHasNorm And nF >= 4 Then
+                    If VBA.UCase(VBA.Trim(f(4))) = "YES" Then g07n_PkNorm(g07n_PkN) = True
+                End If
+            End If
+        End If
+    Next i
+    Exit Sub
+
+EH:
+    g07n_PkN = 0
+
+End Sub
+
+' v71: reads <MSD>\Inputs\NormalExemptions.csv (header IE, Area, IMF, Item, Exempt, Note, Added; one item in ONE secondary per row) into a key list |IE:IMF|.
+' A row counts when IE and IMF are numbers and the Exempt column is not blank.  Read only.  File missing or unreadable = no exempt items (same as before v71).
+Private Sub g07n_ExemptLoad()
+
+    Dim p As String
+    Dim ln() As String
+    Dim n As Long
+    Dim i As Long
+    Dim f() As String
+    Dim nF As Long
+    Dim cIE As Long
+    Dim cIM As Long
+    Dim cEx As Long
+    Dim j As Long
+    Dim a As String
+    Dim b As String
+
+    On Error GoTo EH
+    g07n_ExKeys = ""
+    g07n_ExN = 0
+    p = g07a_Folder()
+    p = VBA.Left(p, VBA.InStrRev(p, "\") - 1) & "\Inputs\NormalExemptions.csv"
+    If VBA.Dir(p) = "" Then Exit Sub
+    If Not g07_LoadCsv(p, ln, n) Then Exit Sub
+    If n < 2 Then Exit Sub
+    nF = g07h_SplitCsv(ln(1), f)
+    For j = 1 To nF
+        Select Case VBA.LCase(VBA.Trim(f(j)))
+            Case "ie": cIE = j
+            Case "imf": cIM = j
+            Case "exempt": cEx = j
+        End Select
+    Next j
+    If cIE = 0 Or cIM = 0 Or cEx = 0 Then Exit Sub
+    For i = 2 To n
+        nF = g07h_SplitCsv(ln(i), f)
+        If nF >= cIE And nF >= cIM And nF >= cEx Then
+            a = VBA.Trim(f(cIE))
+            b = VBA.Trim(f(cIM))
+            If a <> "" And b <> "" And Not (a Like "*[!0-9]*") And Not (b Like "*[!0-9]*") And VBA.Trim(f(cEx)) <> "" Then
+                g07n_ExKeys = g07n_ExKeys & "|" & a & ":" & b & "|"
+                g07n_ExN = g07n_ExN + 1
+            End If
+        End If
+    Next i
+    Exit Sub
+
+EH:
+    g07n_ExKeys = ""
+    g07n_ExN = 0
+
+End Sub
+
+' v71: True when this IMF is exempt from the Normal pack in THIS secondary (IE).
+Private Function g07n_IsExempt(ByVal ie As String, ByVal imf As String) As Boolean
+
+    If g07n_ExKeys = "" Then Exit Function
+    g07n_IsExempt = (VBA.InStr(g07n_ExKeys, "|" & ie & ":" & imf & "|") > 0)
+
+End Function
+
+' v77/v96: builds the overstocked list from ONE read-only source: <MSD>\Inputs\InventoryIssueLog.csv, every row whose Note contains "history of being overstocked"
+' (date = the row's Date).  One entry per IE:IMF, latest date kept.  Missing file = no items.  (v96: the separate OverstockedNoOrder.csv was merged into the Issue Log and is no longer read.)
+Private Sub g07o_Load()
+
+    Dim p As String
+    Dim ln() As String
+    Dim n As Long
+    Dim i As Long
+    Dim j As Long
+    Dim f() As String
+    Dim f0() As String
+    Dim nF As Long
+    Dim cIE As Long
+    Dim cIM As Long
+    Dim cAd As Long
+    Dim cD As Long
+    Dim cN As Long
+    Dim mx As Long
+    Dim a As String
+    Dim b As String
+    Dim dt As Long
+
+    On Error GoTo EH
+    g07o_N = 0
+    ReDim g07o_K(1 To 50)
+    ReDim g07o_D(1 To 50)
+    p = g07a_Folder()
+    p = VBA.Left(p, VBA.InStrRev(p, "\") - 1) & "\Inputs\InventoryIssueLog.csv"
+    If VBA.Dir(p) <> "" Then
+        If g07_LoadCsv(p, ln, n) Then
+            If n >= 2 Then
+                cD = -1: cIE = -1: cIM = -1: cN = -1
+                g07h_NoCutSplit ln(1), f0
+                For j = 0 To UBound(f0)
+                    Select Case VBA.LCase(VBA.Trim(f0(j)))
+                        Case "date": cD = j
+                        Case "ie": cIE = j
+                        Case "imf": cIM = j
+                        Case "note": cN = j
+                    End Select
+                Next j
+                If cD >= 0 And cIE >= 0 And cIM >= 0 And cN >= 0 Then
+                    mx = cD
+                    If cIE > mx Then mx = cIE
+                    If cIM > mx Then mx = cIM
+                    If cN > mx Then mx = cN
+                    For i = 2 To n
+                        g07h_NoCutSplit ln(i), f0
+                        If UBound(f0) >= mx Then
+                            If VBA.InStr(1, f0(cN), "history of being overstocked", vbTextCompare) > 0 Then
+                                a = VBA.Trim(f0(cIE))
+                                b = VBA.Trim(f0(cIM))
+                                If a <> "" And b <> "" And Not (a Like "*[!0-9]*") And Not (b Like "*[!0-9]*") Then g07o_Add a, b, g07o_Ymd(f0(cD))
+                            End If
+                        End If
+                    Next i
+                End If
+            End If
+        End If
+    End If
+    Exit Sub
+
+EH:
+    g07o_N = 0
+
+End Sub
+
+' v77: date text -> yyyymmdd as a number; 0 when it is not a date.
+Private Function g07o_Ymd(ByVal s As String) As Long
+
+    On Error GoTo EH
+    s = VBA.Trim(s)
+    If s = "" Then Exit Function
+    If VBA.IsDate(s) Then g07o_Ymd = VBA.CLng(VBA.Format(VBA.CDate(s), "yyyymmdd"))
+    Exit Function
+
+EH:
+    g07o_Ymd = 0
+
+End Function
+
+' v77: adds IE:IMF to the overstocked list, keeping the LATEST flag date.
+Private Sub g07o_Add(ByVal ie As String, ByVal imf As String, ByVal ymd As Long)
+
+    Dim i As Long
+    Dim k As String
+
+    k = ie & ":" & imf
+    For i = 1 To g07o_N
+        If g07o_K(i) = k Then
+            If ymd > g07o_D(i) Then g07o_D(i) = ymd
+            Exit Sub
+        End If
+    Next i
+    g07o_N = g07o_N + 1
+    If g07o_N > UBound(g07o_K) Then
+        ReDim Preserve g07o_K(1 To UBound(g07o_K) * 2)
+        ReDim Preserve g07o_D(1 To UBound(g07o_D) * 2)
+    End If
+    g07o_K(g07o_N) = k
+    g07o_D(g07o_N) = ymd
+
+End Sub
+
+' v77: True when the IMF is overstocked in THIS secondary (IE) and the flag is not lifted yet.
+' since = the flag date (yyyymmdd, 0 = unknown); cnt = how many of the last consecutive review days you ordered it (lifted at 3).
+Private Function g07o_Check(ByVal ie As String, ByVal imf As String, ByRef since As Long, ByRef cnt As Long) As Boolean
+
+    Dim i As Long
+    Dim k As String
+    Dim hit As Boolean
+
+    since = 0
+    cnt = 0
+    k = ie & ":" & imf
+    For i = 1 To g07o_N
+        If g07o_K(i) = k Then
+            since = g07o_D(i)
+            hit = True
+        End If
+    Next i
+    If Not hit Then Exit Function
+    cnt = g07o_Consec(ie, imf, since)
+    g07o_Check = (cnt < 3)
+
+End Function
+
+' v77: counts, going back from yesterday, the CONSECUTIVE review days (files Opt7b_Review_yyyymmdd.csv, newer than the flag date) on which the item has a row
+' where YOU decided a quantity above 0 (Decision filled, FinalQTY above 0, DecidedAt not starting with "auto").  A day without a file or without a row for the item is
+' not counted and does not break the run; a day where the item has a row but you did not decide a quantity above 0 ends the run.  Stops at 3.
+Private Function g07o_Consec(ByVal ie As String, ByVal imf As String, ByVal since As Long) As Long
+
+    Dim d As Long
+    Dim ymd As Long
+    Dim p As String
+    Dim ln() As String
+    Dim n As Long
+    Dim i As Long
+    Dim j As Long
+    Dim f() As String
+    Dim nF As Long
+    Dim cIE As Long
+    Dim cIM As Long
+    Dim cDe As Long
+    Dim cFi As Long
+    Dim cAt As Long
+    Dim mx As Long
+    Dim cnt As Long
+    Dim stopNow As Boolean
+    Dim fnd As Boolean
+
+    On Error GoTo EH
+    For d = 1 To 21
+        ymd = VBA.CLng(VBA.Format(VBA.DateAdd("d", -d, VBA.Date), "yyyymmdd"))
+        If ymd <= since Then Exit For
+        p = g07h_ArchiveBase() & "\Opt7b_Review\Opt7b_Review_" & VBA.CStr(ymd) & ".csv"
+        If VBA.Dir(p) <> "" Then
+            If g07_LoadCsv(p, ln, n) Then
+                If n >= 2 Then
+                    cIE = 0: cIM = 0: cDe = 0: cFi = 0: cAt = 0
+                    nF = g07h_SplitCsv(ln(1), f)
+                    For j = 1 To nF
+                        Select Case VBA.LCase(VBA.Trim(f(j)))
+                            Case "ie": cIE = j
+                            Case "imf": cIM = j
+                            Case "decision": cDe = j
+                            Case "finalqty": cFi = j
+                            Case "decidedat": cAt = j
+                        End Select
+                    Next j
+                    If cIE > 0 And cIM > 0 And cDe > 0 And cFi > 0 And cAt > 0 Then
+                        mx = cIE
+                        If cIM > mx Then mx = cIM
+                        If cDe > mx Then mx = cDe
+                        If cFi > mx Then mx = cFi
+                        If cAt > mx Then mx = cAt
+                        fnd = False
+                        For i = 2 To n
+                            nF = g07h_SplitCsv(ln(i), f)
+                            If nF >= 1 Then
+                                If VBA.Trim(f(cIE)) = ie Then
+                                    If nF >= cIM Then
+                                        If VBA.Trim(f(cIM)) = imf Then
+                                            fnd = True
+                                            If nF >= mx Then
+                                                If VBA.Trim(f(cDe)) <> "" And VBA.Val(f(cFi)) > 0 And VBA.LCase(VBA.Left(VBA.Trim(f(cAt)), 4)) <> "auto" Then
+                                                    cnt = cnt + 1
+                                                Else
+                                                    stopNow = True
+                                                End If
+                                            Else
+                                                stopNow = True
+                                            End If
+                                        End If
+                                    End If
+                                End If
+                            End If
+                        Next i
+                    End If
+                End If
+            End If
+        End If
+        If stopNow Or cnt >= 3 Then Exit For
+    Next d
+    g07o_Consec = cnt
+    Exit Function
+
+EH:
+    g07o_Consec = cnt
+
+End Function
+
+' v70: the NORMAL pack number of the IMF = the row marked YES in the Normal? column of the pack file (his rule 2026-12-09: the Normal column overrides
+' the other pack rules).  -1 = no Normal? column, or the item has no YES row with a number above 0: the caller then keeps the old behavior.
+Private Function g07n_NormalSize(ByVal imf As String) As Double
+
+    Dim i As Long
+
+    g07n_NormalSize = -1
+    If Not g07n_PkHasNorm Then Exit Function
+    For i = 1 To g07n_PkN
+        If g07n_PkImf(i) = imf Then
+            If g07n_PkNorm(i) Then
+                g07n_NormalSize = g07n_PkNum(i)
+                Exit Function
+            End If
+        End If
+    Next i
+
+End Function
+
+' v56: splits one CSV line into fields; a field in double quotes may hold commas ("" = one quote).  f(0..n).
+Private Sub g07h_NoCutSplit(ByVal s As String, f() As String)
+
+    Dim i As Long
+    Dim c As String
+    Dim cur As String
+    Dim q As Boolean
+    Dim n As Long
+
+    ReDim f(0 To 0)
+    For i = 1 To VBA.Len(s)
+        c = VBA.Mid(s, i, 1)
+        If q Then
+            If c = """" Then
+                If VBA.Mid(s, i + 1, 1) = """" Then
+                    cur = cur & """"
+                    i = i + 1
+                Else
+                    q = False
+                End If
+            Else
+                cur = cur & c
+            End If
+        ElseIf c = """" Then
+            q = True
+        ElseIf c = "," Then
+            f(n) = cur
+            n = n + 1
+            ReDim Preserve f(0 To n)
+            cur = ""
+        Else
+            cur = cur & c
+        End If
+    Next i
+    f(n) = cur
+
+End Sub
+
+' <MSD>\PARX_Order_Archives (created if missing), next to the discrepancy folder.
+Private Function g07h_ArchiveBase() As String
+
+    Dim base As String
+    Dim p As String
+
+    base = g07a_Folder()
+    p = VBA.Left(base, VBA.InStrRev(base, "\") - 1) & "\PARX_Order_Archives"
+    g07h_MakeDir p
+    g07h_ArchiveBase = p
+
+End Function
+
+Private Sub g07h_MakeDir(ByVal p As String)
+
+    On Error Resume Next
+    If VBA.Dir(p, vbDirectory) = "" Then MkDir p
+    Err.Clear
+
+End Sub
+
+Private Sub g07_Log(ByVal path As String, ByVal txt As String)
+
+    Dim ff As Integer
+
+    If path = "" Then Exit Sub
+    On Error Resume Next
+    ff = FreeFile
+    Open path For Append As #ff
+    Print #ff, txt
+    Close #ff
+    Err.Clear
+
+End Sub
+
+' Reads a whole CSV into lines(1..n). Strips a UTF-8 byte-order mark.
+Private Function g07_LoadCsv(ByVal path As String, lines() As String, ByRef n As Long) As Boolean
+
+    Dim ff As Integer
+    Dim t As String
+
+    On Error GoTo EH
+    ReDim lines(1 To 200)
+    n = 0
+    ff = FreeFile
+    Open path For Input As #ff
+    Do Until EOF(ff)
+        Line Input #ff, t
+        n = n + 1
+        If n > UBound(lines) Then ReDim Preserve lines(1 To UBound(lines) * 2)
+        lines(n) = t
+    Loop
+    Close #ff
+    If n = 0 Then Exit Function
+    If VBA.Left(lines(1), 3) = VBA.Chr(239) & VBA.Chr(187) & VBA.Chr(191) Then lines(1) = VBA.Mid(lines(1), 4)
+    g07_LoadCsv = True
+    Exit Function
+
+EH:
+    On Error Resume Next
+    Close #ff
+    g07_LoadCsv = False
+
+End Function
+
+'------------------------------------------------------------------------------
+' Navigation: PRIM -> SEC -> IE -> STO -> DIST. Returns "" or a STOP message.
+'------------------------------------------------------------------------------
+Private Function g07_GoToDist(ByVal ie As String, ByRef hostName As String) As String
+
+    Const STEP_TIMEOUT = 20
+
+    Dim CR As String
+
+    CR = VBA.Chr(13)
+    hostName = ""
+
+    Session.Transmit "SEC" & CR
+    If Not Session.WaitForString("Select STATION NUMBER", STEP_TIMEOUT) Then
+        g07_GoToDist = "Station number prompt did not appear after SEC (IE " & ie & ")." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    Session.Transmit CR
+
+    If Not Session.WaitForString("Select Secondary Inventory Point:", STEP_TIMEOUT) Then
+        g07_GoToDist = "Location prompt did not appear (IE " & ie & ")." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    Session.Transmit "`" & ie & CR
+
+    If Not Session.WaitForString("Select Secondary Inventory Point Main Menu Option:", STEP_TIMEOUT) Then
+        g07_GoToDist = "IE " & ie & " was not accepted by the host." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    hostName = g07_ReadHostName()
+
+    Session.Transmit "STO" & CR
+    If Not Session.WaitForString("Select Stock Replenishment Menu Option:", STEP_TIMEOUT) Then
+        g07_GoToDist = "Stock Replenishment menu did not appear (IE " & ie & ")." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+
+    Session.Transmit "DIST" & CR
+    If Not Session.WaitForString("Select DISTRIBUTION ORDER:", STEP_TIMEOUT) Then
+        g07_GoToDist = "'Select DISTRIBUTION ORDER:' did not appear (IE " & ie & ")." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+
+End Function
+
+' The location name from the header line "(644) Secondary Inventory Point: CLC   USER NAME"
+Private Function g07_ReadHostName() As String
+
+    Dim r As Long
+    Dim t As String
+    Dim p As Long
+    Dim q As Long
+    Dim s As String
+
+    For r = 0 To 30
+        t = g07_RowText(r)
+        p = VBA.InStr(t, "Inventory Point: ")
+        If p > 0 And VBA.InStr(t, "Select") = 0 Then
+            s = VBA.Trim(VBA.Mid(t, p + 17))
+            q = VBA.InStr(s, "  ")
+            If q > 0 Then s = VBA.Left(s, q - 1)
+            g07_ReadHostName = s
+            Exit Function
+        End If
+    Next r
+
+End Function
+
+' Types ?? and reads the "Choose from:" list (page by page if the host pauses).
+' elig = open REGULAR orders dated today. Returns "" or a STOP message.
+Private Function g07_ReadList(ByRef elig() As String, ByRef nElig As Long, ByRef note As String) As String
+
+    Const STEP_TIMEOUT = 20
+
+    Dim pre As String
+    Dim t0 As Double
+    Dim seen As String
+    Dim cnt(1 To 7) As Long
+    Dim ok As Boolean
+    Dim CR As String
+
+    CR = VBA.Chr(13)
+    ReDim elig(1 To 20)
+    nElig = 0
+    seen = "|"
+
+    pre = g07_ScreenKey()
+    Session.Transmit "??" & CR
+    t0 = Timer
+    Do
+        If g07_ScreenKey() <> pre Then
+            If g07_ListEnd() And g07_PromptShown("ISTRIBUTION ORDER:") Then
+                g07_CollectRows seen, elig, nElig, cnt
+                ok = True
+                Exit Do
+            ElseIf g07_PauseShown() Then
+                g07_CollectRows seen, elig, nElig, cnt
+                pre = g07_ScreenKey()
+                Session.Transmit CR
+                t0 = Timer
+            End If
+        End If
+        g07_Pump "ISTRIBUTION ORDER:"
+    Loop While g07_Elapsed(t0) < STEP_TIMEOUT
+
+    If Not ok Then
+        g07_ReadList = "The 'Choose from:' list did not finish appearing." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    If cnt(1) = 0 Then
+        g07_ReadList = "Could not read any order rows from the list." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    If cnt(7) = 1 Then
+        g07_ReadList = "The order list is longer than the screen and today's first open order may be cut off - STOPPED to be safe." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+
+    note = "list: " & cnt(1) & " orders, " & cnt(2) & " open regular order(s) dated today" & _
+           " (other status " & cnt(3) & ", not regular " & cnt(4) & ", open but not today " & cnt(5) & ")"
+
+End Function
+
+' Adds the order rows currently on screen to the counts. cnt(): 1 seen, 2 eligible,
+' 3 non-blank status, 4 not REGULAR, 5 open regular but not today, 6 calls, 7 cut-off flag.
+Private Sub g07_CollectRows(ByRef seen As String, ByRef elig() As String, ByRef nElig As Long, ByRef cnt() As Long)
+
+    Dim r As Long
+    Dim startRow As Long
+    Dim endRow As Long
+    Dim hdr As Boolean
+    Dim firstRow As Boolean
+    Dim t As String
+    Dim orderNo As String
+    Dim cat As Long
+
+    startRow = 0
+    endRow = 40
+    For r = 0 To 40
+        If VBA.InStr(g07_RowText(r), "hoose from:") > 0 Then
+            startRow = r + 1
+            hdr = True
+        End If
+    Next r
+    For r = startRow To 40
+        If VBA.InStr(g07_RowText(r), "ou may enter a new") > 0 Then
+            endRow = r - 1
+            Exit For
+        End If
+    Next r
+
+    cnt(6) = cnt(6) + 1
+    firstRow = True
+    For r = startRow To endRow
+        t = g07_RowText(r)
+        cat = g07_ParseOrderRow(t, orderNo)
+        If cat > 0 Then
+            If firstRow And cnt(6) = 1 And Not hdr And cat = 1 Then cnt(7) = 1
+            firstRow = False
+            If VBA.InStr(seen, "|" & orderNo & "|") = 0 Then
+                seen = seen & orderNo & "|"
+                cnt(1) = cnt(1) + 1
+                Select Case cat
+                    Case 1
+                        nElig = nElig + 1
+                        If nElig > UBound(elig) Then ReDim Preserve elig(1 To UBound(elig) * 2)
+                        elig(nElig) = orderNo
+                        cnt(2) = cnt(2) + 1
+                    Case 2
+                        cnt(3) = cnt(3) + 1
+                    Case 3
+                        cnt(4) = cnt(4) + 1
+                    Case 4
+                        cnt(5) = cnt(5) + 1
+                End Select
+            End If
+        End If
+    Next r
+
+End Sub
+
+' One row of the list, e.g. "   813490        644-CLC     11-23-26     REGULAR ORDER     POSTED"
+' 0 = not an order row; 1 = ELIGIBLE (blank status, REGULAR ORDER, dated today);
+' 2 = has a status (POSTED, RELEASED TO FILL ...); 3 = not a REGULAR ORDER; 4 = open but an earlier day.
+Private Function g07_ParseOrderRow(ByVal t As String, ByRef orderNo As String) As Long
+
+    Dim p As Long
+    Dim q As Long
+    Dim sp As Long
+    Dim before As String
+    Dim tok As String
+    Dim after As String
+
+    p = VBA.InStr(t, "644-")
+    If p <= 1 Then Exit Function
+    before = VBA.Trim(VBA.Left(t, p - 1))
+    sp = VBA.InStrRev(before, " ")
+    tok = VBA.Mid(before, sp + 1)
+    If VBA.Len(tok) < 5 Or (tok Like "*[!0-9]*") Then Exit Function
+    orderNo = tok
+
+    q = VBA.InStr(t, "REGULAR ORDER")
+    If q = 0 Then
+        g07_ParseOrderRow = 3
+        Exit Function
+    End If
+    after = VBA.Trim(VBA.Mid(t, q + VBA.Len("REGULAR ORDER")))
+    If after <> "" Then
+        g07_ParseOrderRow = 2
+        Exit Function
+    End If
+    If VBA.InStr(t, VBA.Format(VBA.Date, "mm-dd-yy")) = 0 Then
+        g07_ParseOrderRow = 4
+        Exit Function
+    End If
+    g07_ParseOrderRow = 1
+
+End Function
+
+' True when the "You may enter a new ..." text is on screen (the end of the list)
+Private Function g07_ListEnd() As Boolean
+
+    Dim r As Long
+
+    For r = 0 To 40
+        If VBA.InStr(g07_RowText(r), "ou may enter a new") > 0 Then
+            g07_ListEnd = True
+            Exit Function
+        End If
+    Next r
+
+End Function
+
+' True if the host is pausing a long list ("press RETURN to continue" style) at the cursor
+Private Function g07_PauseShown() As Boolean
+
+    Dim r As Long
+    Dim k As Long
+    Dim t As String
+
+    r = Session.CursorRow
+    For k = -1 To 1
+        t = VBA.LCase(g07_RowText(r + k))
+        If VBA.InStr(t, "ontinue") > 0 Or VBA.InStr(t, "to stop") > 0 Then
+            g07_PauseShown = True
+            Exit Function
+        End If
+    Next k
+
+End Function
+
+' Types the order number. Returns:
+'   "OK"     order screen is up, page 1, STATUS: << NOT RELEASED >>
+'   "SKIP"   order screen is up but the status is something else (detail = the status text)
+'   "LOCKED" another user is in the order; the host is back at 'Select DISTRIBUTION ORDER:'
+'   "ERR"    unexpected (detail = the message)
+Private Function g07_OpenOrder(ByVal orderNo As String, ByRef pages As Long, ByRef detail As String) As String
+
+    Const STEP_TIMEOUT = 20
+
+    Dim CR As String
+    Dim pre As String
+    Dim st As String
+    Dim cur As Long
+    Dim statusTxt As String
+
+    CR = VBA.Chr(13)
+    pages = 0
+    detail = ""
+
+    pre = g07_ScreenKey()
+    Session.Transmit orderNo & CR
+    st = g07_WaitAfterOrder(orderNo, pre, STEP_TIMEOUT)
+
+    Select Case st
+        Case "REMARKS"
+            Session.Transmit CR
+        Case "ORDER"
+            ' the order screen is already showing
+        Case "LOCKED_PRESS"
+            Session.Transmit CR
+            If Not g07_WaitPrompt("ISTRIBUTION ORDER:", STEP_TIMEOUT) Then
+                g07_OpenOrder = "ERR"
+                detail = "Did not get back to 'Select DISTRIBUTION ORDER:' after the 'another user' message." & vbCrLf & g07_Where()
+                Exit Function
+            End If
+            g07_OpenOrder = "LOCKED"
+            Exit Function
+        Case "LOCKED_DONE"
+            g07_OpenOrder = "LOCKED"
+            Exit Function
+        Case Else
+            g07_OpenOrder = "ERR"
+            detail = "Unrecognised reply from the host after typing the order number." & vbCrLf & g07_Where()
+            Exit Function
+    End Select
+
+    If Not g07_WaitOrderScreen(orderNo, STEP_TIMEOUT, cur, pages) Then
+        g07_OpenOrder = "ERR"
+        detail = "The order screen did not appear." & vbCrLf & g07_Where()
+        Exit Function
+    End If
+    If cur <> 1 Or pages < 1 Then
+        g07_OpenOrder = "ERR"
+        detail = "Expected 'Page: 1 of N' but read page " & cur & " of " & pages & "."
+        Exit Function
+    End If
+
+    statusTxt = g07_ReadStatus(orderNo)
+    If VBA.InStr(statusTxt, "NOT RELEASED") = 0 Then
+        detail = statusTxt
+        g07_OpenOrder = "SKIP"
+        Exit Function
+    End If
+    g07_OpenOrder = "OK"
+
+End Function
+
+' After the order number is typed, what is the host showing?
+'   "ORDER" / "REMARKS" / "LOCKED_PRESS" (message + <Press RETURN to continue>) /
+'   "LOCKED_DONE" (message, already back at 'Select DISTRIBUTION ORDER:') / "" (unrecognised)
+Private Function g07_WaitAfterOrder(ByVal orderNo As String, ByVal pre As String, ByVal timeoutSec As Double) As String
+
+    Dim t0 As Double
+    Dim cur As Long
+    Dim tot As Long
+    Dim r As Long
+    Dim sawLock As Boolean
+    Dim typeSent As Boolean
+
+    t0 = Timer
+    Do
+        If g07_ReadPage(orderNo, cur, tot) Then
+            g07_WaitAfterOrder = "ORDER"
+            Exit Function
+        End If
+        If g07_PromptShown("MARKS:") Then
+            g07_WaitAfterOrder = "REMARKS"
+            Exit Function
+        End If
+        ' v58: a hand-made order (CLC2) first asks "TYPE: REGULAR ORDER//": one Enter accepts it, then the host asks REMARKS: (handled above)
+        If Not typeSent Then
+            If g07_PromptShown("REGULAR ORDER//") Then
+                typeSent = True
+                Debug.Print "   order " & orderNo & ": TYPE: REGULAR ORDER// prompt - Enter sent"
+                Session.Transmit VBA.Chr(13)
+            End If
+        End If
+        If g07_ScreenKey() <> pre Then
+            sawLock = False
+            For r = 0 To 30
+                If VBA.InStr(g07_RowText(r), "OTHER USER IS WORKING") > 0 Then sawLock = True
+            Next r
+            If sawLock Then
+                If g07_PromptShown("RETURN to continue>") Then
+                    g07_WaitAfterOrder = "LOCKED_PRESS"
+                    Exit Function
+                End If
+                If g07_PromptShown("ISTRIBUTION ORDER:") Then
+                    g07_WaitAfterOrder = "LOCKED_DONE"
+                    Exit Function
+                End If
+            End If
+        End If
+        g07_Pump "MARKS:"
+    Loop While g07_Elapsed(t0) < timeoutSec
+
+End Function
+
+' The text after "STATUS:" on the order screen's header row
+Private Function g07_ReadStatus(ByVal orderNo As String) As String
+
+    Dim r As Long
+    Dim t As String
+    Dim p As Long
+
+    For r = 0 To 30
+        t = g07_RowText(r)
+        p = VBA.InStr(t, "STATUS:")
+        If p > 0 And VBA.InStr(t, orderNo) > 0 Then
+            g07_ReadStatus = VBA.Trim(VBA.Mid(t, p + 7))
+            Exit Function
+        End If
+    Next r
+
+End Function
+
+' True when the cursor row shows a "Select Item(s):" prompt (either 'Next Screen//' or 'Quit//')
+Private Function g07_ItemPromptShown() As Boolean
+
+    Dim r As Long
+    Dim k As Long
+
+    r = Session.CursorRow
+    For k = -1 To 1
+        If VBA.InStr(g07_RowText(r + k), "Item(s):") > 0 Then
+            g07_ItemPromptShown = True
+            Exit Function
+        End If
+    Next k
+
+End Function
+
+Private Function g07_WaitItemPrompt(ByVal timeoutSec As Double) As Boolean
+
+    Dim t0 As Double
+
+    t0 = Timer
+    Do
+        If g07_ItemPromptShown() Then
+            g07_WaitItemPrompt = True
+            Exit Function
+        End If
+        g07_Pump "Item(s):"
+    Loop While g07_Elapsed(t0) < timeoutSec
+
+End Function
+
+' From anywhere in the order view: Enter at each "Select Item(s):" prompt (once per screen)
+' until the host is back at 'Select DISTRIBUTION ORDER:'. Returns "" or a STOP message.
+Private Function g07_ExitOrder() As String
+
+    Dim t0 As Double
+    Dim lastSent As String
+    Dim sent As Long
+
+    t0 = Timer
+    Do
+        If g07_PromptShown("ISTRIBUTION ORDER:") Then Exit Function
+        If g07_ItemPromptShown() Then
+            If g07_ScreenKey() <> lastSent Then
+                sent = sent + 1
+                If sent > 15 Then
+                    g07_ExitOrder = "Too many Enters while leaving the order." & vbCrLf & g07_Where()
+                    Exit Function
+                End If
+                lastSent = g07_ScreenKey()
+                Session.Transmit VBA.Chr(13)
+                t0 = Timer
+            End If
+        End If
+        g07_Pump "ISTRIBUTION ORDER:"
+    Loop While g07_Elapsed(t0) < 20
+
+    g07_ExitOrder = "Did not get back to 'Select DISTRIBUTION ORDER:' after leaving the order." & vbCrLf & g07_Where()
+
+End Function
+
+'------------------------------------------------------------------------------
+' Screen helpers (same rules as the g07b/g07c helpers: GetText has 4 arguments, leading
+' characters can be lost so only mid-prompt text is matched, and every wait goes
+' through WaitForString so the terminal can receive host data).
+'------------------------------------------------------------------------------
+Private Function g07_ReturnToPrim() As Boolean
+
+    Dim CR As String
+    Dim attempt As Long
+
+    CR = VBA.Chr(13)
+    For attempt = 1 To 6
+        Session.Transmit "^PRIM" & CR
+        If Session.WaitForString("Select Primary Inventory Point Main Menu Option:", 10) Then
+            g07_ReturnToPrim = True
+            Exit Function
+        End If
+        Session.Transmit "^" & CR
+        Session.Transmit CR
+    Next attempt
+
+End Function
+
+Private Function g07_RowText(ByVal r As Long) As String
+
+    If r < 0 Then Exit Function
+    On Error Resume Next
+    g07_RowText = Session.GetText(r, 1, r, Session.DisplayColumns)
+    If Err.Number <> 0 Then g07_RowText = ""
+    Err.Clear
+
+End Function
+
+Private Function g07_Where() As String
+
+    Dim r As Long
+
+    r = Session.CursorRow
+    g07_Where = "CursorRow=" & r & "  CursorColumn=" & Session.CursorColumn & vbCrLf & _
+                "above: [" & VBA.Left(g07_RowText(r - 1), 70) & "]" & vbCrLf & _
+                "at:    [" & VBA.Left(g07_RowText(r), 70) & "]" & vbCrLf & _
+                "below: [" & VBA.Left(g07_RowText(r + 1), 70) & "]"
+
+End Function
+
+Private Function g07_ScreenKey() As String
+
+    Dim r As Long
+    Dim s As String
+
+    s = Session.CursorRow & "," & Session.CursorColumn
+    For r = 0 To 30
+        s = s & "|" & g07_RowText(r)
+    Next r
+    g07_ScreenKey = s
+
+End Function
+
+Private Sub g07_Pump(ByVal txt As String)
+
+    Dim dummy As Boolean
+
+    dummy = Session.WaitForString(txt, 1)
+
+End Sub
+
+Private Function g07_Elapsed(ByVal t0 As Double) As Double
+
+    Dim d As Double
+
+    d = Timer - t0
+    If d < 0 Then d = d + 86400
+    g07_Elapsed = d
+
+End Function
+
+' True when the prompt text is at the cursor (+/- 1 row) with nothing typed after it
+Private Function g07_PromptShown(ByVal frag As String) As Boolean
+
+    Dim r As Long
+    Dim k As Long
+    Dim t As String
+    Dim p As Long
+
+    r = Session.CursorRow
+    For k = -1 To 1
+        t = g07_RowText(r + k)
+        p = VBA.InStr(t, frag)
+        If p > 0 Then
+            If VBA.Trim(VBA.Mid(t, p + VBA.Len(frag))) = "" Then
+                g07_PromptShown = True
+                Exit Function
+            End If
+        End If
+    Next k
+
+End Function
+
+Private Function g07_WaitPrompt(ByVal frag As String, ByVal timeoutSec As Double) As Boolean
+
+    Dim t0 As Double
+
+    t0 = Timer
+    Do
+        If g07_PromptShown(frag) Then
+            g07_WaitPrompt = True
+            Exit Function
+        End If
+        g07_Pump frag
+    Loop While g07_Elapsed(t0) < timeoutSec
+
+End Function
+
+Private Function g07_WaitChange(ByVal pre As String, ByVal timeoutSec As Double) As Boolean
+
+    Dim t0 As Double
+
+    t0 = Timer
+    Do
+        If g07_ScreenKey() <> pre Then
+            g07_WaitChange = True
+            Exit Function
+        End If
+        g07_Pump "more actions"
+    Loop While g07_Elapsed(t0) < timeoutSec
+
+End Function
+
+' Reads "Page:    1 of    6". Only counts when the row with this order number and
+' "STATUS:" is showing too.
+' v103: True when no row of the screen holds 6 digits in a row (an order number).  Used to tell an EMPTY order list from a list that could not be read:
+' if any order-like number is on the screen the list is NOT treated as empty and the old "could not read" stop stays.
+Private Function g07m_NoOrderNumberOnScreen() As Boolean
+
+    Dim r As Long
+    Dim i As Long
+    Dim run As Long
+    Dim t As String
+    Dim ch As String
+
+    For r = 0 To 40
+        t = g07_RowText(r)
+        run = 0
+        For i = 1 To VBA.Len(t)
+            ch = VBA.Mid(t, i, 1)
+            If ch >= "0" And ch <= "9" Then
+                run = run + 1
+                If run >= 6 Then Exit Function
+            Else
+                run = 0
+            End If
+        Next i
+    Next r
+    g07m_NoOrderNumberOnScreen = True
+
+End Function
+
+Private Function g07_ReadPage(ByVal orderNo As String, ByRef cur As Long, ByRef tot As Long) As Boolean
+
+    Dim r As Long
+    Dim t As String
+    Dim p As Long
+    Dim q As Long
+    Dim rest As String
+    Dim c As String
+    Dim n As String
+    Dim sawOrder As Boolean
+    Dim gotPage As Boolean
+    Dim pgS2 As String
+    Dim pgS3 As String
+    Dim pgSp As Long
+
+    For r = 0 To 30
+        t = g07_RowText(r)
+        If VBA.InStr(t, "STATUS:") > 0 And VBA.InStr(t, orderNo) > 0 Then sawOrder = True
+        If Not gotPage Then
+            p = VBA.InStr(t, "Page:")
+            If p > 0 Then
+                rest = VBA.Mid(t, p + 5)
+                q = VBA.InStr(rest, " of ")
+                If q > 0 Then
+                    c = VBA.Trim(VBA.Left(rest, q - 1))
+                    n = VBA.Trim(VBA.Mid(rest, q + 4))
+                    If VBA.IsNumeric(c) And VBA.IsNumeric(n) Then
+                        cur = VBA.CLng(c)
+                        tot = VBA.CLng(n)
+                        gotPage = True
+                    End If
+                Else
+                    ' v103: the host sometimes redraws the header as "Page:    2    6" (no "of"); the two numbers are then read as page and total
+                    pgS2 = VBA.Trim(rest)
+                    pgSp = VBA.InStr(pgS2, " ")
+                    If pgSp > 0 Then
+                        c = VBA.Left(pgS2, pgSp - 1)
+                        pgS3 = VBA.Trim(VBA.Mid(pgS2, pgSp + 1))
+                        pgSp = VBA.InStr(pgS3, " ")
+                        If pgSp > 0 Then pgS3 = VBA.Left(pgS3, pgSp - 1)
+                        n = pgS3
+                        If VBA.IsNumeric(c) And VBA.IsNumeric(n) Then
+                            cur = VBA.CLng(c)
+                            tot = VBA.CLng(n)
+                            gotPage = True
+                        End If
+                    End If
+                End If
+            End If
+        End If
+    Next r
+    g07_ReadPage = (sawOrder And gotPage)
+
+End Function
+
+Private Function g07_WaitOrderScreen(ByVal orderNo As String, ByVal timeoutSec As Double, ByRef cur As Long, ByRef tot As Long) As Boolean
+
+    Dim t0 As Double
+
+    t0 = Timer
+    Do
+        If g07_ReadPage(orderNo, cur, tot) Then
+            g07_WaitOrderScreen = True
+            Exit Function
+        End If
+        g07_Pump "more actions"
+    Loop While g07_Elapsed(t0) < timeoutSec
+
+End Function
